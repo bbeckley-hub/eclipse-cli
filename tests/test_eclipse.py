@@ -6,6 +6,7 @@ from pathlib import Path
 from eclipse_cli import cmd_init, main
 from eclipse_data import write_master
 from scripts.build_data_bundle import build_bundle
+from scripts.build_master_tsv import main as build_master_main
 
 
 def _write(path: Path, text: str) -> None:
@@ -156,3 +157,11 @@ def test_flat_layout_builds_master_in_memory(tmp_path, capsys):
     data_dir = _fixture(tmp_path / "flat", flat=True)
     assert _count(capsys, data_dir, "--st", "131") == "1"
     assert _count(capsys, data_dir, "--amr", "blaCTX-M-15") == "1"
+
+
+def test_builder_discovers_extracted_bundle_directory(tmp_path, capsys):
+    data_dir = _fixture(tmp_path / "data" / "eclipse_data_all", flat=True)
+    assert build_master_main(["--data-dir", str(tmp_path)]) == 0
+    assert (data_dir / "master" / "eclipse_all.tsv").is_file()
+    assert (data_dir / "master" / "eclipse_manifest.json").is_file()
+    assert "4 rows" in capsys.readouterr().out

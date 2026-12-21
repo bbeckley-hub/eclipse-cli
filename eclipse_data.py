@@ -199,6 +199,37 @@ def metadata_file(data_dir: Path) -> Optional[Path]:
     return find_data_file(Path(data_dir), *METADATA_CANDIDATES)
 
 
+def has_eclipse_data(data_dir: Path) -> bool:
+    data_dir = Path(data_dir)
+    if metadata_file(data_dir) is not None:
+        return True
+    return any(module_file(data_dir, module) for module in TYPING_CANDIDATES) or any(
+        module_file(data_dir, module, gene=True) for module in GENE_CANDIDATES
+    )
+
+
+def resolve_data_dir(path: Path) -> Path:
+    root = Path(path).expanduser().resolve()
+    data_child = root / "data"
+    candidates = [data_child, root] if data_child.is_dir() else [root]
+    for candidate in candidates:
+        if has_eclipse_data(candidate):
+            return candidate
+    matches = []
+    for candidate in candidates:
+        try:
+            children = sorted(child for child in candidate.iterdir() if child.is_dir())
+        except OSError:
+            continue
+        matches.extend(child for child in children if has_eclipse_data(child))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        choices = ", ".join(str(match) for match in matches)
+        raise ValueError(f"Multiple ECLIPSE data directories found; use --data-dir explicitly: {choices}")
+    return data_child if data_child.is_dir() else root
+
+
 def _unique_header(header: Iterable[str]) -> list[str]:
     result = []
     counts = Counter()
