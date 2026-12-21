@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "eclipse-cli"
+version = "0.1.0"
+description = "Command-line interface for the ECLIPSE Escherichia coli genomic surveillance database"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [
+    {name = "Brown Beckley", email = "brownbeckley94@gmail.com"},
+]
+keywords = ["bioinformatics", "genomics", "escherichia-coli", "surveillance", "cli"]
+dependencies = [
+    "pandas>=1.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+eclipse = "eclipse_cli:main"
+
+[project.urls]
+Homepage = "https://argus-db.org/eclipse/"
+Documentation = "https://github.com/bbeckley-hub/eclipse-cli"
+Repository = "https://github.com/bbeckley-hub/eclipse-cli"
+"Bug Tracker" = "https://github.com/bbeckley-hub/eclipse-cli/issues"
+
+[tool.setuptools]
+py-modules = ["eclipse_cli", "eclipse_data"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
