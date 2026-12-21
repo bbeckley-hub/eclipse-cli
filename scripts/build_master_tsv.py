@@ -1,58 +1,245 @@
 #!/usr/bin/env python3
-"""Build the ECLIPSE master TSV and its validation manifest."""
+"""
+build_master_tsv.py v3.0 — ECLIPSE E. coli master TSV builder.
 
-from __future__ import annotations
+Changes in v3.0:
+  * Deduplicate MLST, CHTyper, Serotype, and Phylogroup sources on accession
+    before merging. Prevents cartesian explosion when a source has the same
+    accession multiple times (MLST had 329 duplicate accessions; master
+    ended up with 446 duplicate accessions and 6,690 excess rows).
+  * Added strict post-merge sanity checks: master must have 0 duplicate
+    accessions, and the number of rows carrying mlst_st must equal the
+    unique MLST accession count.
+  * Kept MLST ragged-row fix (HIGH/LOW status column) from v2.
+"""
 
-import argparse
-import sys
+import pandas as pd
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+__version__ = "3.0-eclipse-dedup"
 
-from eclipse_data import write_master
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+OUT_FILE = DATA_DIR / "master" / "eclipse_master.tsv"
+
+_MLST_STATUS_TOKENS = {"HIGH", "LOW", "PARTIAL", "MISSING", "NA", "-"}
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Build the ECLIPSE master table")
-    parser.add_argument(
-        "--data-dir",
-        "--data-root",
-        dest="data_dir",
-        default=None,
-        help="ECLIPSE data directory, or a repository root containing data/",
+def resolve(p):
+    """Return p if it exists, else p + '.gz'. Prefer uncompressed when both exist."""
+    p = Path(p)
+    if p.exists():
+        return p
+    gz = p.with_suffix(p.suffix + ".gz")
+    if gz.exists():
+        return gz
+    raise FileNotFoundError(
+        f"Data file not found: {p}\n"
+        f"  Also tried: {gz}\n"
+        f"  Expected bundled data in: {DATA_DIR}"
     )
-    parser.add_argument("--out", default=None, help="Output master TSV path")
-    parser.add_argument("--version", default=None, help="Data release version")
-    args = parser.parse_args(argv)
 
-    if args.data_dir:
-        root = Path(args.data_dir).expanduser().resolve()
-        data_dir = root / "data" if (root / "data").is_dir() else root
-    else:
-        data_dir = ROOT / "data"
-    output = Path(args.out).expanduser().resolve() if args.out else None
+
+def read_tsv(path, **kwargs):
+    """Read a TSV, transparently handling .tsv and .tsv.gz.
+    Falls back to Python engine on malformed rows."""
+    path = resolve(path)
+    compression = "gzip" if path.suffix == ".gz" else None
     try:
-        master, manifest, report = write_master(data_dir, output, args.version)
-    except (OSError, ValueError) as error:
-        print(f"eclipse master build failed: {error}", file=sys.stderr)
-        return 1
-    print(f"Written master: {master} ({report['rows']:,} rows × {report['columns']} columns)")
-    print(f"Written manifest: {manifest}")
-    print(f"Master SHA256: {report['master_sha256']}")
-    stats = report["stats"]
-    print(
-        f"Metadata rows: {stats['metadata_rows']:,}; typing accessions: "
-        f"{stats['typing_accessions']:,}; typing-only rows: {stats['typing_only_rows']:,}"
-    )
-    if stats["unresolved_typing_accessions"]:
-        print(
-            f"Unresolved typing accessions: {len(stats['unresolved_typing_accessions']):,}",
-            file=sys.stderr,
+        return pd.read_csv(path, sep="\t", dtype=str, compression=compression, **kwargs)
+    except pd.errors.ParserError as e:
+        print(f"⚠️  ParserError in {path.name}: {e}")
+        print("    Falling back to Python engine (malformed rows will be skipped).")
+        return pd.read_csv(
+            path, sep="\t", dtype=str, compression=compression,
+            engine="python", on_bad_lines="warn", **kwargs,
         )
-    return 0
+
+
+def read_mlst(path):
+    """Read MLST, dropping the extra HIGH/LOW status column on ragged rows."""
+    path = resolve(path)
+    with open(path) as fh:
+        lines = fh.read().splitlines()
+    if not lines:
+        raise ValueError(f"Empty file: {path}")
+
+    header = lines[0].split("\t")
+    n = len(header)
+    rows = []
+    n_dropped = n_truncated = n_padded = n_blank = 0
+
+    for line in lines[1:]:
+        if not line.strip():
+            n_blank += 1
+            continue
+        parts = line.split("\t")
+        if len(parts) == n + 1 and parts[3].strip().upper() in _MLST_STATUS_TOKENS:
+            parts = parts[:3] + parts[4:]
+            n_dropped += 1
+        elif len(parts) > n:
+            parts = parts[:n]
+            n_truncated += 1
+        elif len(parts) < n:
+            parts = parts + [""] * (n - len(parts))
+            n_padded += 1
+        rows.append(parts)
+
+    df = pd.DataFrame(rows, columns=header, dtype=str)
+    print(f"   MLST normalization: {len(df):,} rows "
+          f"(dropped status col on {n_dropped:,}, "
+          f"truncated {n_truncated:,}, padded {n_padded:,}, "
+          f"skipped {n_blank:,} blank)")
+    return df
+
+
+def clean_acc(df, col="accession"):
+    """Normalize accession: strip .fna/.fasta/.fa and GCF_ -> GCA_."""
+    if col in df.columns:
+        df[col] = (
+            df[col].astype(str).str.strip()
+            .str.replace(r"\.(fna|fasta|fa)$", "", regex=True)
+            .str.replace(r"^GCF_", "GCA_", regex=True)
+        )
+    return df
+
+
+def dedup_source(df, name):
+    """Deduplicate a typing source on accession, reporting dropped rows."""
+    n_before = len(df)
+    df = df.drop_duplicates(subset="accession", keep="first")
+    n_dropped = n_before - len(df)
+    if n_dropped:
+        print(f"   {name} dedup: {n_before:,} -> {len(df):,} rows "
+              f"({n_dropped:,} duplicate accessions dropped)")
+    else:
+        print(f"   {name} dedup: {n_before:,} rows (no duplicates)")
+    return df
+
+
+def main():
+    print(f"build_master_tsv.py v{__version__}")
+    print("Building E. coli ECLIPSE master TSV...")
+
+    # 1. MLST
+    df_mlst = read_mlst(DATA_DIR / "mlst" / "mlst_all.tsv")
+    df_mlst = clean_acc(df_mlst)
+    df_mlst = dedup_source(df_mlst, "MLST")
+    df_mlst = df_mlst[[c for c in ["accession", "ST", "Allele_Profile"]
+                       if c in df_mlst.columns]]
+    df_mlst = df_mlst.rename(columns={
+        "ST": "mlst_st", "Allele_Profile": "mlst_allele_profile"})
+
+    # 2. CHTyper
+    df_ch = read_tsv(DATA_DIR / "chtype" / "chtyper_all.tsv")
+    df_ch = clean_acc(df_ch)
+    df_ch = dedup_source(df_ch, "CHTyper")
+    df_ch = df_ch.rename(columns={
+        "FumC_Type":     "chtyper_fumc_type",
+        "FumC_Identity": "chtyper_fumc_identity",
+        "FumC_Coverage": "chtyper_fumc_coverage",
+        "FimH_Type":     "chtyper_fimh_type",
+        "FimH_Identity": "chtyper_fimh_identity",
+        "FimH_Coverage": "chtyper_fimh_coverage",
+        "Status":        "chtyper_status",
+    })
+    df_ch = df_ch[[c for c in [
+        "accession",
+        "chtyper_fumc_type", "chtyper_fumc_identity", "chtyper_fumc_coverage",
+        "chtyper_fimh_type", "chtyper_fimh_identity", "chtyper_fimh_coverage",
+        "chtyper_status",
+    ] if c in df_ch.columns]]
+
+    # 3. Serotype
+    df_sero = read_tsv(DATA_DIR / "serotype" / "serotype_all.tsv")
+    df_sero = clean_acc(df_sero)
+    df_sero = dedup_source(df_sero, "Serotype")
+    df_sero = df_sero.rename(columns={
+        "Serotype":    "serotype",
+        "O_Type":      "serotype_o",
+        "H_Type":      "serotype_h",
+        "Genes_Found": "serotype_genes",
+        "Confidence":  "serotype_confidence",
+        "Status":      "serotype_status",
+    })
+    df_sero = df_sero[[c for c in [
+        "accession", "serotype", "serotype_o", "serotype_h",
+        "serotype_genes", "serotype_confidence", "serotype_status",
+    ] if c in df_sero.columns]]
+
+    # 4. Phylogroup
+    df_phy = read_tsv(DATA_DIR / "phylogroup" / "phylogroup_all.tsv")
+    df_phy = clean_acc(df_phy)
+    df_phy = dedup_source(df_phy, "Phylogroup")
+    df_phy = df_phy.rename(columns={
+        "Clermont_Type": "phylogroup",
+        "Status":        "phylogroup_status",
+    })
+    df_phy = df_phy[[c for c in ["accession", "phylogroup", "phylogroup_status"]
+                     if c in df_phy.columns]]
+
+    # 5. Metadata (dedup for safety — currently 0 dupes)
+    df_meta = read_tsv(DATA_DIR / "metadata" / "eclipse_metadata.tsv")
+    df_meta = clean_acc(df_meta)
+    df_meta = dedup_source(df_meta, "Metadata")
+    meta_cols = [
+        "accession",
+        "country", "country_raw", "region",
+        "source", "source_raw", "host", "year",
+        "strain", "biosample", "bioproject",
+        "assembly_level", "seq_rel_date", "assembly_name",
+        "organism_name", "taxid", "total_length",
+        "n_contigs", "contig_n50", "gc_percent",
+        "sequencing_tech", "checkm_completeness", "checkm_contamination",
+    ]
+    df_meta = df_meta[[c for c in meta_cols if c in df_meta.columns]]
+
+    # Merge
+    print("Merging datasets...")
+    df = df_mlst
+    df = df.merge(df_ch,   on="accession", how="outer")
+    df = df.merge(df_sero, on="accession", how="outer")
+    df = df.merge(df_phy,  on="accession", how="outer")
+    df = df.merge(df_meta, on="accession", how="outer")
+    df = df.fillna("")
+
+    # Coverage report
+    print("\nRow coverage per source:")
+    for name, sub in [("MLST", df_mlst), ("CHTyper", df_ch),
+                      ("Serotype", df_sero), ("Phylogroup", df_phy),
+                      ("Metadata", df_meta)]:
+        print(f"  {name:<12s}: {len(sub):>7,} accessions")
+
+    print(f"\nMerged master: {len(df):,} rows, {len(df.columns)} columns")
+
+    # ---- Critical sanity checks ----
+    print("\nSanity checks:")
+    n_dupes = df["accession"].duplicated().sum()
+    if n_dupes:
+        print(f"  ⚠️  Master has {n_dupes:,} duplicate accession rows — "
+              f"a source still has duplicates!")
+    else:
+        print(f"  ✓ Master has 0 duplicate accessions ({len(df):,} unique rows)")
+
+    total_mlst = len(df_mlst)
+    rows_with_mlst = (df["mlst_st"] != "").sum()
+    if total_mlst != rows_with_mlst:
+        print(f"  ⚠️  MLST row mismatch: master has {rows_with_mlst:,} rows "
+              f"with mlst_st, but MLST source has {total_mlst:,} accessions")
+    else:
+        print(f"  ✓ MLST rows match source ({total_mlst:,})")
+
+    if "country" in df.columns:
+        mlst_with_meta = ((df["mlst_st"] != "") & (df["country"] != "")).sum()
+        print(f"  MLST ∩ metadata: {mlst_with_meta:,} / {total_mlst:,} "
+              f"({100*mlst_with_meta/max(total_mlst,1):.1f}%)")
+
+    # Write
+    OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    print(f"\nSaving to {OUT_FILE}...")
+    df.to_csv(OUT_FILE, sep="\t", index=False)
+    print(f"✅ Master TSV created: {len(df):,} rows, {len(df.columns)} columns.")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

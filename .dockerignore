@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+
+# Dev / CI
+.git/
+.github/
+tests/
+scripts/
+*.bak
+*.bak2
+*.pre-*
+
+# Meta (Dockerfile reads pyproject.toml directly, doesn't need these)
+Dockerfile
+.dockerignore

@@ -1,39 +1,33 @@
 #!/usr/bin/env python3
-"""Command-line interface for the ECLIPSE Escherichia coli database."""
+"""
+eclipse_cli.py — Command-line interface for ECLIPSE.
 
-from __future__ import annotations
+Query the ECLIPSE Escherichia coli genomic surveillance database from
+the terminal. The full dataset ships bundled with the package.
+
+ECLIPSE is part of the ARGUS initiative for ESKAPE pathogen surveillance.
+
+Author:      Brown Beckley
+Affiliation: University of Ghana Medical School, Accra, Ghana
+License:     MIT
+"""
 
 import argparse
+import gzip
+import hashlib
 import json
 import os
 import re
 import signal
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-
-from eclipse_data import (
-    BASE_COLUMNS,
-    MANIFEST_NAME,
-    MASTER_NAME,
-    NA_VALUES,
-    TYPING_COLUMNS,
-    accession_key,
-    build_master_rows,
-    find_data_file,
-    is_assembly_accession,
-    metadata_file,
-    module_file,
-    normalize_accession,
-    pair_key,
-    read_table,
-    sha256_file,
-)
 
 if sys.platform != "win32" and hasattr(signal, "SIGPIPE"):
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
@@ -44,60 +38,18 @@ __affiliation__ = "University of Ghana Medical School, Accra, Ghana"
 __license__ = "MIT"
 
 DATA_REPO = "bbeckley-hub/argus-data"
-DATA_ASSET_NAME = "eclipse_data_all.zip"
+DATA_ASSET_NAME = "eclipse-data.zip"
 DATA_TAG_PREFIX = "eclipse-data-"
 
-EXT_MAP = {
-    "tsv": ".tsv",
-    "csv": ".csv",
-    "json": ".json",
-    "accession": ".txt",
-    "sra": "_sra_runs.txt",
-    "biosample": "_biosamples.txt",
-    "bioproject": "_bioprojects.txt",
-}
-VALID_FORMATS = set(EXT_MAP)
-SRA_FORMATS = {"sra", "biosample", "bioproject"}
-
-LINEAGE_SIGNATURES = {
-    "ST131": {"st": "131", "phylogroup": "B2", "fimh": "30", "serotype": "O25b:H4"},
-    "ST10": {"st": "10", "phylogroup": "A", "fimh": "1"},
-    "ST73": {"st": "73", "phylogroup": "B2"},
-    "ST95": {"st": "95", "phylogroup": "B2"},
-    "ST127": {"st": "127", "phylogroup": "B2"},
-    "ST69": {"st": "69", "phylogroup": "D"},
-    "ST38": {"st": "38", "phylogroup": "D"},
-    "ST405": {"st": "405", "phylogroup": "D"},
-    "ST58": {"st": "58", "phylogroup": "B1"},
-    "ST410": {"st": "410", "phylogroup": "A"},
-}
+WEB_URL = "https://argus-db.org/eclipse/"
+GITHUB_URL = "https://github.com/bbeckley-hub/eclipse-cli"
 
 
-class _Palette:
-    CODES = {
-        "RESET": "\033[0m",
-        "BOLD": "\033[1m",
-        "DIM": "\033[2m",
-        "ITALIC": "\033[3m",
-        "UNDER": "\033[4m",
-        "RED": "\033[91m",
-        "GREEN": "\033[92m",
-        "YELLOW": "\033[93m",
-        "BLUE": "\033[94m",
-        "MAGENTA": "\033[95m",
-        "CYAN": "\033[96m",
-        "GOLD": "\033[33m",
-        "GRAY": "\033[90m",
-    }
+# ---------------------------------------------------------------------------
+# Color
+# ---------------------------------------------------------------------------
 
-    def __init__(self, enabled: bool):
-        self.enabled = enabled
-
-    def __getattr__(self, name: str) -> str:
-        return self.CODES.get(name, "") if self.enabled else ""
-
-
-def _supports_color(stream) -> bool:
+def _supports_color(stream):
     if os.environ.get("NO_COLOR"):
         return False
     if os.environ.get("FORCE_COLOR"):
@@ -108,55 +60,174 @@ def _supports_color(stream) -> bool:
         return False
 
 
+class _Palette:
+    CODES = {
+        "RESET": "\033[0m", "BOLD": "\033[1m", "DIM": "\033[2m",
+        "ITALIC": "\033[3m", "UNDER": "\033[4m",
+        "RED": "\033[91m", "GREEN": "\033[92m", "YELLOW": "\033[93m",
+        "BLUE": "\033[94m", "MAGENTA": "\033[95m", "CYAN": "\033[96m",
+        "WHITE": "\033[97m", "GOLD": "\033[33m", "GRAY": "\033[90m",
+    }
+
+    def __init__(self, enabled):
+        self._on = enabled
+
+    def __getattr__(self, name):
+        return self.CODES.get(name, "") if self._on else ""
+
+
 C = _Palette(_supports_color(sys.stderr))
 CO = _Palette(_supports_color(sys.stdout))
 
+
+# ---------------------------------------------------------------------------
+# Banner
+# ---------------------------------------------------------------------------
+
 ECLIPSE_ASCII = r"""
-  _____ _   _ _____ _   _ ___
- |_   _| \ | |_   _| \ | |_ _|
-   | |  \ \| | | | |  \\| || |
-   | | | |\\  | | | | |\\  || |
-   |_| |_| \_| |_| |_| \_|___|
+ _____ ____ _    ___ ____  ____  _____
+| ____/ ___| |  |_ _|  _ \/ ___|  ____|
+|  _|| |   | |   | || |_) \___ \  _|
+| |__| |___| |___| ||  __/ ___) | |___
+|_____\____|_____|___|_|  |____/|_____|
 """
 
 
-def print_banner(quiet: bool = False) -> None:
+def print_banner(quiet=False):
     if quiet or not _supports_color(sys.stderr):
         return
     print(f"{C.GOLD}{C.BOLD}{ECLIPSE_ASCII}{C.RESET}", file=sys.stderr)
     print(
-        f"{C.CYAN}  ECLIPSE  ·  E. coli Library for Integrated Pathogen Surveillance and Epidemiology  ·  v{__version__}{C.RESET}",
+        f"{C.CYAN}  Escherichia coli genomic surveillance  ·  v{__version__}{C.RESET}",
         file=sys.stderr,
     )
-    print(f"{C.DIM}  {__affiliation__}  ·  MIT License{C.RESET}", file=sys.stderr)
+    print(
+        f"{C.DIM}  ARGUS initiative  ·  {__affiliation__}  ·  MIT License{C.RESET}",
+        file=sys.stderr,
+    )
     print("", file=sys.stderr)
 
 
-def log_loading(message: str) -> None:
-    print(f"{C.CYAN}🔍  {message}{C.RESET}", file=sys.stderr)
+# ---------------------------------------------------------------------------
+# Data discovery
+# ---------------------------------------------------------------------------
+
+def _xdg_data_home() -> Optional[Path]:
+    if sys.platform == "win32":
+        ad = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        return Path(ad) / "eclipse" if ad else None
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "eclipse"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg) / "eclipse"
+    return Path.home() / ".local" / "share" / "eclipse"
 
 
-def log_found(count: int) -> None:
-    print(f"{C.GREEN}{C.BOLD}✨  Found {count:,} matching accessions{C.RESET}", file=sys.stderr)
+def _get_candidates(explicit: Optional[str] = None) -> list[Path]:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser().resolve())
+    env = os.environ.get("ECLIPSE_DATA_DIR")
+    if env:
+        candidates.append(Path(env).expanduser().resolve())
+    xdg = _xdg_data_home()
+    if xdg:
+        candidates.append(xdg)
+    candidates.extend([
+        Path.home() / ".eclipse" / "data",
+        Path.cwd() / "data",
+        Path(sys.prefix) / "share" / "eclipse" / "data",
+    ])
+    return candidates
 
 
-def log_debug(message: str) -> None:
-    print(f"{C.GRAY}    [debug] {message}{C.RESET}", file=sys.stderr)
+def find_data_dir(explicit: Optional[str] = None) -> Optional[Path]:
+    for c in _get_candidates(explicit):
+        try:
+            if (c / "master" / "eclipse_master.tsv").exists() or \
+               (c / "master" / "eclipse_master.tsv.gz").exists():
+                return c
+        except (OSError, PermissionError):
+            continue
+    return None
 
 
-def log_error(message: str) -> None:
-    print(f"{C.RED}{C.BOLD}❌  {message}{C.RESET}", file=sys.stderr)
+def find_data_file(data_dir: Path, *rel_paths: str) -> Optional[Path]:
+    for rel in rel_paths:
+        p = data_dir / rel
+        if p.exists():
+            return p
+        gz = p.with_suffix(p.suffix + ".gz")
+        if gz.exists():
+            return gz
+    return None
 
 
-def log_warn(message: str) -> None:
-    print(f"{C.YELLOW}⚠️   {message}{C.RESET}", file=sys.stderr)
+def read_tsv(path, **kwargs) -> pd.DataFrame:
+    path = Path(path)
+    if not path.exists():
+        gz = path.with_suffix(path.suffix + ".gz")
+        if gz.exists():
+            path = gz
+        else:
+            raise FileNotFoundError(f"Data file not found: {path}")
+
+    compression = "gzip" if path.suffix == ".gz" else None
+    try:
+        return pd.read_csv(
+            path, sep="\t", dtype=str,
+            compression=compression, **kwargs,
+        )
+    except pd.errors.ParserError as e:
+        print(f"⚠️  ParserError in {path.name}: {e}", file=sys.stderr)
+        print("    Falling back to Python engine (malformed rows skipped).",
+              file=sys.stderr)
+        return pd.read_csv(
+            path, sep="\t", dtype=str, compression=compression,
+            engine="python", on_bad_lines="warn", **kwargs,
+        )
 
 
-def log_info(message: str) -> None:
-    print(f"{C.CYAN}ℹ️   {message}{C.RESET}", file=sys.stderr)
+def load_master(data_dir: Path) -> pd.DataFrame:
+    p = find_data_file(data_dir, "master/eclipse_master.tsv")
+    if p is None:
+        raise FileNotFoundError(
+            f"Master table not found under {data_dir}/master/\n"
+            "  Run: eclipse init"
+        )
+    return read_tsv(p)
 
 
-def log_write(path: Path, rows: int, fmt: str) -> None:
+# ---------------------------------------------------------------------------
+# Logging helpers
+# ---------------------------------------------------------------------------
+
+def log_loading(msg):
+    print(f"{C.CYAN}🔍  {msg}{C.RESET}", file=sys.stderr)
+
+
+def log_found(n):
+    print(f"{C.GREEN}{C.BOLD}✨  Found {n:,} matching genomes{C.RESET}", file=sys.stderr)
+
+
+def log_debug(msg):
+    print(f"{C.GRAY}    [debug] {msg}{C.RESET}", file=sys.stderr)
+
+
+def log_error(msg):
+    print(f"{C.RED}{C.BOLD}❌  {msg}{C.RESET}", file=sys.stderr)
+
+
+def log_warn(msg):
+    print(f"{C.YELLOW}⚠️   {msg}{C.RESET}", file=sys.stderr)
+
+
+def log_info(msg):
+    print(f"{C.CYAN}ℹ️   {msg}{C.RESET}", file=sys.stderr)
+
+
+def log_write(path, rows, fmt):
     print(
         f"{C.GREEN}💾{C.RESET}  {C.CYAN}{path}{C.RESET}  "
         f"{C.DIM}({rows:,} rows · {fmt.upper()}){C.RESET}",
@@ -164,12 +235,513 @@ def log_write(path: Path, rows: int, fmt: str) -> None:
     )
 
 
-def debug_step(label: str, frame: pd.DataFrame, enabled: bool) -> None:
+def log_zero():
+    print(f"{C.YELLOW}{C.BOLD}⚠️   Found 0 matching genomes{C.RESET}", file=sys.stderr)
+    print(
+        f"{C.GRAY}    💡  Try removing a filter, or run with "
+        f"{C.BOLD}--debug{C.RESET}{C.GRAY} to see where the count drops.{C.RESET}",
+        file=sys.stderr,
+    )
+
+
+def debug_step(label, df, enabled):
     if enabled:
-        log_debug(f"{label}: {len(frame):,} rows")
+        log_debug(f"{label}: {len(df):,} rows")
 
 
-def print_footer(quiet: bool = False, count_mode: bool = False) -> None:
+# ---------------------------------------------------------------------------
+# Typing / metadata filters
+# ---------------------------------------------------------------------------
+
+def _norm_st(value):
+    v = str(value).strip()
+    if v.upper().startswith("ST"):
+        v = v[2:]
+    return v
+
+
+def filter_st(df, value, debug=False):
+    t = _norm_st(value)
+    col = df["mlst_st"].fillna("").astype(str).str.strip()
+    col = col.str.replace(r"^[Ss][Tt]", "", regex=True)
+    result = df[col == t]
+    debug_step(f"--st {t}", result, debug)
+    return result
+
+
+def _norm_chtyper(value, prefix):
+    s = str(value).strip().lower()
+    if s.startswith(prefix):
+        s = s[len(prefix):]
+    return s
+
+
+def filter_fumc(df, value, debug=False):
+    t = _norm_chtyper(value, "fumc")
+    col = df["chtyper_fumc_type"].fillna("").astype(str).str.lower()
+    col = col.str.replace(r"^fumc", "", regex=True).str.strip()
+    result = df[col == t]
+    debug_step(f"--fumc {t}", result, debug)
+    return result
+
+
+def filter_fimh(df, value, debug=False):
+    t = _norm_chtyper(value, "fimh")
+    col = df["chtyper_fimh_type"].fillna("").astype(str).str.lower()
+    col = col.str.replace(r"^fimh", "", regex=True).str.strip()
+    result = df[col == t]
+    debug_step(f"--fimh {t}", result, debug)
+    return result
+
+
+def _norm_sero(value):
+    return str(value).strip().upper().replace(" ", "")
+
+
+def filter_serotype(df, value, debug=False):
+    s = _norm_sero(value)
+    sero = df["serotype"].fillna("").str.upper().str.replace(" ", "", regex=False)
+    if ":" in s:
+        result = df[sero == s]
+    elif s.startswith("O"):
+        col = df["serotype_o"].fillna("").str.upper().str.strip()
+        result = df[col == s]
+    elif s.startswith("H"):
+        col = df["serotype_h"].fillna("").str.upper().str.strip()
+        result = df[col == s]
+    else:
+        result = df[sero.str.contains(s, na=False, regex=False)]
+    debug_step(f"--serotype {s}", result, debug)
+    return result
+
+
+def filter_o_type(df, value, debug=False):
+    s = str(value).strip().upper()
+    if not s.startswith("O"):
+        s = "O" + s
+    result = df[df["serotype_o"].fillna("").str.upper().str.strip() == s]
+    debug_step(f"--o-type {s}", result, debug)
+    return result
+
+
+def filter_h_type(df, value, debug=False):
+    s = str(value).strip().upper()
+    if not s.startswith("H"):
+        s = "H" + s
+    result = df[df["serotype_h"].fillna("").str.upper().str.strip() == s]
+    debug_step(f"--h-type {s}", result, debug)
+    return result
+
+
+def filter_phylogroup(df, value, debug=False):
+    t = str(value).strip().upper()
+    result = df[df["phylogroup"].fillna("").str.upper().str.strip() == t]
+    debug_step(f"--phylogroup {t}", result, debug)
+    return result
+
+
+def filter_country(df, value, debug=False):
+    c = str(value).strip().lower()
+    col_a = df["country"].fillna("").str.lower()
+    col_b = df["country_raw"].fillna("").str.lower() if "country_raw" in df.columns else col_a
+    result = df[
+        col_a.str.contains(c, na=False, regex=False)
+        | col_b.str.contains(c, na=False, regex=False)
+    ]
+    debug_step(f"--country '{value}'", result, debug)
+    return result
+
+
+def filter_region(df, value, debug=False):
+    c = str(value).strip().lower()
+    result = df[df["region"].fillna("").str.lower().str.contains(c, na=False, regex=False)]
+    debug_step(f"--region '{value}'", result, debug)
+    return result
+
+
+def filter_source(df, value, debug=False):
+    s = str(value).strip().lower()
+    col_a = df["source"].fillna("").str.lower()
+    col_b = df["source_raw"].fillna("").str.lower() if "source_raw" in df.columns else col_a
+    result = df[
+        col_a.str.contains(s, na=False, regex=False)
+        | col_b.str.contains(s, na=False, regex=False)
+    ]
+    debug_step(f"--source '{value}'", result, debug)
+    return result
+
+
+def filter_host(df, value, debug=False):
+    h = str(value).strip()
+    result = df[df["host"].fillna("").str.contains(h, case=False, na=False, regex=False)]
+    debug_step(f"--host '{value}'", result, debug)
+    return result
+
+
+def filter_year(df, value, debug=False):
+    yc = df["year"].fillna("").astype(str).str[:4]
+    if "-" in str(value):
+        a, b = str(value).split("-", 1)
+        result = df[(yc >= a.strip()) & (yc <= b.strip())]
+        debug_step(f"--year {a}-{b}", result, debug)
+    else:
+        result = df[yc == str(value).strip()]
+        debug_step(f"--year {value}", result, debug)
+    return result
+
+
+def filter_complete(df, debug=False):
+    result = df[df["assembly_level"].fillna("") == "Complete Genome"]
+    debug_step("--complete-only", result, debug)
+    return result
+
+
+def filter_min_completeness(df, value, debug=False):
+    comp = pd.to_numeric(df["checkm_completeness"], errors="coerce")
+    result = df[comp >= float(value)]
+    debug_step(f"--min-completeness {value}", result, debug)
+    return result
+
+
+def filter_max_contamination(df, value, debug=False):
+    cont = pd.to_numeric(df["checkm_contamination"], errors="coerce")
+    result = df[cont <= float(value)]
+    debug_step(f"--max-contamination {value}", result, debug)
+    return result
+
+
+def filter_has_st(df, debug=False):
+    mask = df["mlst_st"].notna() & (df["mlst_st"].fillna("").str.strip().ne(""))
+    result = df[mask]
+    debug_step("--has-st", result, debug)
+    return result
+
+
+def filter_has_serotype(df, debug=False):
+    mask = df["serotype"].notna() & (df["serotype"].fillna("").str.strip().ne(""))
+    result = df[mask]
+    debug_step("--has-serotype", result, debug)
+    return result
+
+
+def filter_has_chtyper(df, debug=False):
+    fumc = df["chtyper_fumc_type"].fillna("").str.lower().str.strip()
+    fimh = df["chtyper_fimh_type"].fillna("").str.lower().str.strip()
+    mask = (~fumc.isin(["", "unknown", "na"])) | (~fimh.isin(["", "unknown", "na"]))
+    result = df[mask]
+    debug_step("--has-chtyper", result, debug)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Gene filters (runtime join against data/gene_annotation/)
+# ---------------------------------------------------------------------------
+
+def _gene_col(df_gene: pd.DataFrame) -> Optional[str]:
+    for c in [
+        "gene", "Gene", "gene_name", "Gene_Name",
+        "mutation", "Mutation", "mutation_name", "Mutation_Name",
+        "replicon", "Replicon", "AMR_Gene", "Virulence_Gene",
+    ]:
+        if c in df_gene.columns:
+            return c
+    return None
+
+
+def _norm_gene(name):
+    s = str(name).strip().lower()
+    s = re.sub(r"[()\[\]\s]", "", s)
+    return s
+
+
+def _gene_matches(value, request):
+    """Anchored match: exact, allele suffix, bracket-normalized exact,
+    or family prefix with a reference-accession parenthetical.
+
+    Matches:
+      mecA    -> mecA, mecA_6, mecA(AP001918)_1
+      tetM    -> tet(M), tet(M)_13, tetM
+      IncFIB  -> IncFIB, IncFIB(AP001918)_1, IncFIB(AP001918)_1_pRSB107
+
+    Does NOT match:
+      bla     -> blaCTX-M-15            (prefix has no _ / - / ( boundary)
+      IncF    -> IncFIB(AP001918)_1     (prefix has no boundary)
+    """
+    v = str(value).strip().lower()
+    g = str(request).strip().lower()
+    if v == g:
+        return True
+    if v.startswith(g + "_") or v.startswith(g + "-") or v.startswith(g + "("):
+        return True
+    nv = _norm_gene(v)
+    ng = _norm_gene(g)
+    return nv == ng or nv.startswith(ng + "_") or nv.startswith(ng + "-")
+
+
+def _split_genes(value):
+    return [g.strip() for g in str(value).split(",") if g.strip()]
+
+
+def _gene_filter(df, gene_path, genes, match_all, label, debug=False):
+    if gene_path is None or not Path(gene_path).exists():
+        log_error(f"Gene table not found for {label}: {gene_path}")
+        log_info("Reinstall the package or run: eclipse init")
+        sys.exit(1)
+
+    df_gene = read_tsv(gene_path)
+    if "accession" not in df_gene.columns:
+        log_error(f"Gene table {Path(gene_path).name} has no accession column")
+        sys.exit(1)
+
+    df_gene["accession"] = (
+        df_gene["accession"].astype(str)
+        .str.replace(r"\.(fna|fasta|fa)$", "", regex=True)
+    )
+
+    gene_col = _gene_col(df_gene)
+    if not gene_col:
+        log_warn(f"No gene column found in {Path(gene_path).name}")
+        return df
+
+    vocab = df_gene[gene_col].fillna("").astype(str)
+
+    unknown = []
+    for g in genes:
+        if not vocab.map(lambda v, _g=g: _gene_matches(v, _g)).any():
+            unknown.append(g)
+
+    if unknown:
+        log_error(f"Unknown gene(s) in {Path(gene_path).name}: {', '.join(unknown)}")
+        examples = sorted(set(vocab.head(50).tolist()))
+        print(f"    Example valid names: {', '.join(examples[:15])}",
+              file=sys.stderr)
+        sys.exit(1)
+
+    hit_sets = []
+    for g in genes:
+        mask = vocab.map(lambda v, _g=g: _gene_matches(v, _g))
+        hit_sets.append(set(df_gene.loc[mask, "accession"]))
+
+    if match_all:
+        valid = hit_sets[0] if hit_sets else set()
+        for s in hit_sets[1:]:
+            valid = valid.intersection(s)
+    else:
+        valid = set()
+        for s in hit_sets:
+            valid = valid.union(s)
+
+    result = df[df["accession"].isin(valid)]
+    debug_step(f"{label} {','.join(genes)}", result, debug)
+    return result
+
+
+def _amr_path(data_dir):
+    return find_data_file(
+        data_dir,
+        "gene_annotation/amr_all.tsv",
+        "gene_annotations/amr_all.tsv",
+    )
+
+
+def _vir_path(data_dir):
+    return find_data_file(
+        data_dir,
+        "gene_annotation/vfdb_all.tsv",
+        "gene_annotations/vfdb_all.tsv",
+        "gene_annotation/vir_all.tsv",
+        "gene_annotations/vir_all.tsv",
+    )
+
+
+def _plasmid_path(data_dir):
+    return find_data_file(
+        data_dir,
+        "gene_annotation/plasmid_all.tsv",
+        "gene_annotations/plasmid_all.tsv",
+    )
+
+
+def _mutation_path(data_dir):
+    return find_data_file(
+        data_dir,
+        "gene_annotation/mutation_all.tsv",
+        "gene_annotations/mutation_all.tsv",
+    )
+
+
+def filter_amr(df, data_dir, genes, match_all, debug=False):
+    return _gene_filter(
+        df, _amr_path(data_dir), _split_genes(genes), match_all,
+        "--amr", debug,
+    )
+
+
+def filter_vir(df, data_dir, genes, match_all, debug=False):
+    return _gene_filter(
+        df, _vir_path(data_dir), _split_genes(genes), match_all,
+        "--vir", debug,
+    )
+
+
+def filter_plasmid(df, data_dir, genes, match_all, debug=False):
+    return _gene_filter(
+        df, _plasmid_path(data_dir), _split_genes(genes), match_all,
+        "--plasmid", debug,
+    )
+
+
+def filter_mutation(df, data_dir, genes, match_all, debug=False):
+    return _gene_filter(
+        df, _mutation_path(data_dir), _split_genes(genes), match_all,
+        "--mutation", debug,
+    )
+
+
+# Acquired carbapenemases in E. coli
+CARBAPENEMASE_RE = re.compile(
+    r"bla(?:KPC|NDM|VIM|IMP|OXA-48|OXA-181|OXA-232|OXA-244|OXA-484)",
+    re.IGNORECASE,
+)
+
+
+def filter_crab(df, data_dir, debug=False):
+    amr_path = _amr_path(data_dir)
+    if amr_path is None:
+        log_warn("AMR table not found; cannot apply --crab")
+        return df
+
+    amr = read_tsv(amr_path)
+    amr["accession"] = amr["accession"].astype(str).str.replace(
+        r"\.(fna|fasta|fa)$", "", regex=True
+    )
+    gene_col = _gene_col(amr)
+    if not gene_col:
+        log_warn("No gene column in AMR table")
+        return df
+
+    hits = amr[amr[gene_col].fillna("").str.contains(CARBAPENEMASE_RE, na=False)]
+    accs = set(hits["accession"])
+    result = df[df["accession"].isin(accs)]
+    debug_step(
+        f"--crab ({len(accs):,} accessions with acquired carbapenemase)",
+        result, debug,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Boolean OR / NOT
+# ---------------------------------------------------------------------------
+
+OR_FN = {
+    "st": filter_st,
+    "fumc": filter_fumc,
+    "fimh": filter_fimh,
+    "serotype": filter_serotype,
+    "o_type": filter_o_type,
+    "h_type": filter_h_type,
+    "phylogroup": filter_phylogroup,
+    "country": filter_country,
+    "region": filter_region,
+    "source": filter_source,
+    "host": filter_host,
+    "year": filter_year,
+}
+
+GENE_FN = {
+    "amr": filter_amr,
+    "vir": filter_vir,
+    "plasmid": filter_plasmid,
+    "mutation": filter_mutation,
+}
+
+
+def apply_or(df, fname, value, debug=False):
+    parts = [p.strip() for p in str(value).split(",") if p.strip()]
+    if len(parts) <= 1:
+        return OR_FN[fname](df, value, debug=debug)
+    mask = pd.Series(False, index=df.index)
+    for p in parts:
+        sub = OR_FN[fname](df, p, debug=debug)
+        mask |= df.index.isin(sub.index)
+    result = df[mask]
+    debug_step(
+        "--" + fname.replace("_", "-") + " " + " | ".join(parts),
+        result, debug,
+    )
+    return result
+
+
+def apply_not(df, fname, value, data_dir, debug=False):
+    if fname == "crab":
+        sub = filter_crab(df, data_dir, debug=debug)
+    elif fname in GENE_FN:
+        sub = GENE_FN[fname](
+            df, data_dir, str(value), match_all=False, debug=debug
+        )
+    else:
+        parts = [p.strip() for p in str(value).split(",") if p.strip()]
+        mask = pd.Series(False, index=df.index)
+        for p in parts:
+            s = OR_FN[fname](df, p, debug=debug)
+            mask |= df.index.isin(s.index)
+        sub = df[mask]
+
+    result = df[~df.index.isin(sub.index)]
+    debug_step("--not-" + fname.replace("_", "-") + " " + str(value),
+               result, debug)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Output serialization
+# ---------------------------------------------------------------------------
+
+EXT_MAP = {
+    "accession": ".txt",
+    "biosample": "_biosamples.txt",
+    "bioproject": "_bioprojects.txt",
+    "tsv": ".tsv",
+    "csv": ".csv",
+    "json": ".json",
+}
+VALID_FORMATS = set(EXT_MAP.keys())
+
+
+def serialize(df, fmt):
+    if fmt == "accession":
+        return "\n".join(df["accession"].tolist()) + ("\n" if len(df) else "")
+    if fmt == "tsv":
+        return df.to_csv(sep="\t", index=False)
+    if fmt == "csv":
+        return df.to_csv(index=False)
+    if fmt == "json":
+        return df.to_json(orient="records", indent=2, force_ascii=False)
+    if fmt in ("biosample", "bioproject"):
+        col = "biosample" if fmt == "biosample" else "bioproject"
+        if col not in df.columns:
+            return ""
+        seen = set()
+        for val in df[col].dropna():
+            for piece in str(val).split(","):
+                piece = piece.strip()
+                if piece and piece != "NA":
+                    seen.add(piece)
+        return "\n".join(sorted(seen)) + "\n" if seen else ""
+    raise ValueError(f"Unknown format: {fmt}")
+
+
+def resolve_output_paths(base_output, formats):
+    p = Path(base_output)
+    for ext in EXT_MAP.values():
+        if p.suffix == ext:
+            p = p.with_suffix("")
+            break
+    return {fmt: Path(str(p) + EXT_MAP[fmt]) for fmt in formats}
+
+
+def print_footer(quiet=False, count_mode=False):
     if quiet:
         return
     line = f"{C.GRAY}{'─' * 76}{C.RESET}"
@@ -177,922 +749,902 @@ def print_footer(quiet: bool = False, count_mode: bool = False) -> None:
     print(line, file=sys.stderr)
     if count_mode:
         print(
-            f"{C.CYAN}  🧬  https://argus-db.org/eclipse/  ·  eclipse --about  ·  eclipse --help{C.RESET}",
+            f"{C.CYAN}  🧬  {WEB_URL}  ·  eclipse --about  ·  eclipse --help{C.RESET}",
             file=sys.stderr,
         )
     else:
-        print(f"{C.GOLD}{C.BOLD}  🧬  ECLIPSE-CLI{C.RESET}", file=sys.stderr)
-        print(f"{C.CYAN}  🌐  Web     {C.RESET}https://argus-db.org/eclipse/", file=sys.stderr)
-        print(f"{C.GOLD}  ⭐  Star    {C.RESET}https://github.com/bbeckley-hub/eclipse-cli", file=sys.stderr)
-        print(f"{C.RED}  🐛  Bugs    {C.RESET}https://github.com/bbeckley-hub/eclipse-cli/issues", file=sys.stderr)
+        print(
+            f"{C.GOLD}{C.BOLD}  🧬  ECLIPSE-CLI{C.RESET}  "
+            f"{C.DIM}·  {__affiliation__}{C.RESET}",
+            file=sys.stderr,
+        )
+        print(
+            f"{C.CYAN}  🌐  Web     {C.RESET}{WEB_URL}",
+            file=sys.stderr,
+        )
+        print(
+            f"{C.GOLD}  ⭐  Star    {C.RESET}{GITHUB_URL}",
+            file=sys.stderr,
+        )
+        print(
+            f"{C.RED}  🐛  Bugs    {C.RESET}{GITHUB_URL}/issues",
+            file=sys.stderr,
+        )
+        print(
+            f"{C.CYAN}  📚  Docs    {C.RESET}eclipse --examples  ·  "
+            f"eclipse --about  ·  eclipse --list <field>",
+            file=sys.stderr,
+        )
     print(line, file=sys.stderr)
 
 
-def _xdg_data_home() -> Optional[Path]:
-    if sys.platform == "win32":
-        value = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        return Path(value) / "eclipse" if value else None
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "eclipse"
-    value = os.environ.get("XDG_DATA_HOME")
-    return Path(value) / "eclipse" if value else Path.home() / ".local" / "share" / "eclipse"
+# ---------------------------------------------------------------------------
+# Help / examples / about
+# ---------------------------------------------------------------------------
+
+HELP_EPILOG = f"""
+{CO.GOLD}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+{CO.GOLD}{CO.BOLD}  ⚡  QUICK EXAMPLES{CO.RESET}
+{CO.GOLD}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+
+{CO.CYAN}  Count ST131 genomes:{CO.RESET}
+    $ eclipse --st 131 --count
+
+{CO.CYAN}  ST131-H30 genomes in the United States:{CO.RESET}
+    $ eclipse --lineage ST131-H30 --country "United States" --count
+
+{CO.CYAN}  Export serotype O25:H4 isolates:{CO.RESET}
+    $ eclipse --serotype O25:H4 -o o25h4.txt
+
+{CO.CYAN}  Phylogroup B2 with blaCTX-M-15:{CO.RESET}
+    $ eclipse --phylogroup B2 --amr blaCTX-M-15 --count
+
+{CO.CYAN}  Virulence gene fimH:{CO.RESET}
+    $ eclipse --vir aap --count
+
+{CO.CYAN}  Plasmid replicon IncFIB:{CO.RESET}
+    $ eclipse --plasmid IncFIB --count
+
+{CO.CYAN}  Boolean: ST131 or ST73, excluding blaTEM-1:{CO.RESET}
+    $ eclipse --st 131,ST73 --not-amr blaTEM-1 --count
+
+{CO.CYAN}  List available phylogroups:{CO.RESET}
+    $ eclipse --list phylogroup
+
+{CO.GOLD}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+{CO.GOLD}{CO.BOLD}  📚  MORE INFORMATION{CO.RESET}
+{CO.GOLD}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+
+    eclipse --examples      Full gallery of example queries
+    eclipse --about         Author, affiliation, citations, and links
+    eclipse --list FIELD    List unique values in a column
+    eclipse --version       CLI version and data version
+"""
 
 
-def _get_data_dir_candidates(explicit: Optional[str] = None) -> list[Path]:
-    candidates = []
-    if explicit:
-        candidates.append(Path(explicit).expanduser().resolve())
-    environment = os.environ.get("ECLIPSE_DATA_DIR")
-    if environment:
-        candidates.append(Path(environment).expanduser().resolve())
-    xdg = _xdg_data_home()
-    if xdg:
-        candidates.append(xdg)
-    candidates.extend([
-        Path.home() / ".eclipse" / "data",
-        Path.cwd() / "data",
-        Path.cwd(),
-        Path(sys.prefix) / "share" / "eclipse" / "data",
-    ])
-    return candidates
+EXAMPLES_GALLERY = f"""
+{CO.CYAN}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+{CO.CYAN}{CO.BOLD}  🧬  ECLIPSE CLI — Example Queries{CO.RESET}
+{CO.GRAY}      Copy-paste these into your terminal.{CO.RESET}
+{CO.CYAN}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  📊  Counting genomes{CO.RESET}
+    {CO.CYAN}$ eclipse --st 131 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --phylogroup B2 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --serotype O25:H4 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --crab --count{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  📤  Exporting accessions{CO.RESET}
+    {CO.CYAN}$ eclipse --st 131 -o st131.txt{CO.RESET}
+    {CO.CYAN}$ eclipse --st 131 --format tsv,accession -o st131_results{CO.RESET}
+    {CO.CYAN}$ eclipse --amr blaCTX-M-15 --format csv,json,accession -o ctxm{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  🧬  Typing filters{CO.RESET}
+    {CO.CYAN}$ eclipse --st 131 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --fumc 11 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --fimh 30 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --serotype O25:H4 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --phylogroup B2 --count{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  🌍  Geography and source{CO.RESET}
+    {CO.CYAN}$ eclipse --country Ghana --count{CO.RESET}
+    {CO.CYAN}$ eclipse --region Africa --source blood --count{CO.RESET}
+    {CO.CYAN}$ eclipse --host "Homo sapiens" --count{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  💊  Gene content{CO.RESET}
+    {CO.CYAN}$ eclipse --amr blaCTX-M-15 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --amr blaCTX-M-15,blaTEM-1 --any --count{CO.RESET}
+    {CO.CYAN}$ eclipse --vir aap --count{CO.RESET}
+    {CO.CYAN}$ eclipse --plasmid IncFIB --count{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  ⚙️  Quality filters{CO.RESET}
+    {CO.CYAN}$ eclipse --complete-only --count{CO.RESET}
+    {CO.CYAN}$ eclipse --min-completeness 95 --count{CO.RESET}
+    {CO.CYAN}$ eclipse --complete-only --max-contamination 2 --count{CO.RESET}
+
+{CO.GOLD}{CO.BOLD}  🔍  Exploring the data{CO.RESET}
+    {CO.CYAN}$ eclipse --list st{CO.RESET}
+    {CO.CYAN}$ eclipse --list serotype{CO.RESET}
+    {CO.CYAN}$ eclipse --list phylogroup{CO.RESET}
+    {CO.CYAN}$ eclipse --list country{CO.RESET}
+"""
 
 
-def _is_data_dir(path: Path) -> bool:
-    try:
-        if find_data_file(path, "master/eclipse_all.tsv", "eclipse_all.tsv"):
-            return True
-        return metadata_file(path) is not None
-    except (OSError, PermissionError):
-        return False
+ABOUT_TEXT = f"""
+{CO.CYAN}{CO.BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{CO.RESET}
+
+  {CO.CYAN}Author:{CO.RESET}       {__author__}
+  {CO.CYAN}Affiliation:{CO.RESET}  {__affiliation__}
+  {CO.CYAN}License:{CO.RESET}      {__license__}
+  {CO.CYAN}Version:{CO.RESET}      v{__version__}
+
+{CO.GOLD}{CO.BOLD}  📖  About ECLIPSE{CO.RESET}
+{CO.GRAY}  ─────────────────────────────────────────────────────────────{CO.RESET}
+
+  ECLIPSE is an Escherichia coli genomic surveillance database and CLI
+  within the ARGUS initiative for ESKAPE pathogen surveillance.
+
+  The master table bundles MLST, CHTyper, serotype, phylogroup, and
+  epidemiological metadata. Gene annotations (AMR, VFDB, plasmid,
+  mutation) are stored separately and joined at query time by accession.
+
+{CO.GOLD}{CO.BOLD}  🔗  Links{CO.RESET}
+{CO.GRAY}  ─────────────────────────────────────────────────────────────{CO.RESET}
+
+    {CO.CYAN}🌐  Web platform:{CO.RESET}    {WEB_URL}
+    {CO.CYAN}📦  PyPI:{CO.RESET}            https://pypi.org/project/eclipse-cli/
+    {CO.CYAN}📚  CLI repo:{CO.RESET}        {GITHUB_URL}
+    {CO.CYAN}🧬  ARGUS umbrella:{CO.RESET}  https://argus-db.org/
+    {CO.CYAN}🐛  Report bugs:{CO.RESET}     {GITHUB_URL}/issues
+"""
 
 
-def find_data_dir(explicit: Optional[str] = None) -> Optional[Path]:
-    for candidate in _get_data_dir_candidates(explicit):
-        if _is_data_dir(candidate):
-            return candidate
-        for child in (candidate / "eclipse-data", candidate / "eclipse_data", candidate / "eclipse_data_all"):
-            if _is_data_dir(child):
-                return child
-    return None
+# ---------------------------------------------------------------------------
+# --version
+# ---------------------------------------------------------------------------
 
-
-def read_tsv(path: Path) -> pd.DataFrame:
-    rows, header, _ = read_table(path, repair_mlst=Path(path).name.startswith("mlst_all"))
-    return pd.DataFrame(rows, columns=header, dtype=str).fillna("")
-
-
-def read_manifest(data_dir: Path) -> dict:
-    path = find_data_file(data_dir, f"master/{MANIFEST_NAME}", MANIFEST_NAME)
-    if path is None:
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
-def load_master(data_dir: Path) -> pd.DataFrame:
-    path = find_data_file(data_dir, f"master/{MASTER_NAME}", MASTER_NAME)
-    if path is not None:
-        frame = read_tsv(path)
-    else:
-        rows, columns, _ = build_master_rows(data_dir)
-        frame = pd.DataFrame(rows, columns=columns, dtype=str).fillna("")
-    for column in BASE_COLUMNS + TYPING_COLUMNS:
-        if column not in frame.columns:
-            frame[column] = ""
-    frame["accession"] = frame["accession"].map(normalize_accession)
-    if "canonical_accession" not in frame.columns or not frame["canonical_accession"].astype(str).str.strip().any():
-        frame["canonical_accession"] = frame["accession"]
-    else:
-        canonical = _series(frame, "canonical_accession")
-        frame["canonical_accession"] = [
-            normalize_accession(value) if str(value).strip() else accession
-            for value, accession in zip(canonical, frame["accession"])
-        ]
-    return frame
-
-
-def _series(frame: pd.DataFrame, column: str) -> pd.Series:
-    if column not in frame.columns:
-        return pd.Series("", index=frame.index, dtype=str)
-    return frame[column].fillna("").astype(str)
-
-
-def _parts(value: object) -> list[str]:
-    return [part.strip() for part in str(value).split(",") if part.strip()]
-
-
-def _apply_or(
-    frame: pd.DataFrame,
-    value: object,
-    predicate,
-    label: str,
-    debug: bool,
-) -> pd.DataFrame:
-    mask = pd.Series(False, index=frame.index, dtype=bool)
-    for part in _parts(value):
-        part_mask = predicate(frame, part).fillna(False).astype(bool)
-        mask = mask.astype(bool) | part_mask.astype(bool)
-    result = frame[mask]
-    debug_step(label, result, debug)
-    return result
-
-
-def _norm_st(value: object) -> str:
-    return re.sub(r"^ST[\s_-]*", "", str(value).strip(), flags=re.IGNORECASE).strip()
-
-
-def _norm_phylogroup(value: object) -> str:
-    text = re.sub(r"^CLERMONT[\s_-]*", "", str(value).strip(), flags=re.IGNORECASE)
-    return re.sub(r"\s+", "", text).upper()
-
-
-def _canonical_o_text(text: str) -> str:
-    if text == "O25B" or text.startswith("O25B:"):
-        return "O25" + text[4:]
-    return text
-
-
-def _norm_serotype(value: object) -> str:
-    text = re.sub(r"\s+", "", str(value).strip()).upper()
-    if ":" in text and not text.startswith(("O", "UNKNOWN")):
-        text = "O" + text
-    return _canonical_o_text(text)
-
-
-def _norm_o(value: object) -> str:
-    text = re.sub(r"\s+", "", str(value).strip()).upper()
-    if text and not text.startswith(("O", "UNKNOWN")):
-        text = "O" + text
-    return _canonical_o_text(text)
-
-
-def _norm_h(value: object) -> str:
-    text = re.sub(r"\s+", "", str(value).strip()).upper()
-    if text and not text.startswith(("H", "UNKNOWN")):
-        text = "H" + text
-    return text
-
-
-def _norm_fumc(value: object) -> str:
-    text = re.sub(r"\s+", "", str(value).strip()).upper()
-    text = re.sub(r"^FUMC", "", text)
-    return "FUMC" + text if text else ""
-
-
-def _norm_fimh(value: object) -> str:
-    text = re.sub(r"\s+", "", str(value).strip()).upper()
-    text = re.sub(r"^FIMH", "", text)
-    return "FIMH" + text if text else ""
-
-
-def _exact_predicate(column: str, normalizer):
-    def predicate(frame: pd.DataFrame, value: object) -> pd.Series:
-        target = normalizer(value)
-        return _series(frame, column).map(lambda item: normalizer(item) == target)
-    return predicate
-
-
-def _country_predicate(frame: pd.DataFrame, value: object) -> pd.Series:
-    query = str(value).strip().lower()
-    country = _series(frame, "country").str.strip().str.lower()
-    raw = _series(frame, "country_raw").str.strip().str.lower()
-    mask = (country == query) | (raw == query)
-    mask |= raw.str.startswith(query + ":") | raw.str.startswith(query + ",")
-    if query in {"usa", "us", "united states"}:
-        mask |= country.isin({"usa", "us", "united states"}) | raw.isin({"usa", "us", "united states"})
-    if query in {"uk", "united kingdom"}:
-        mask |= country.isin({"uk", "united kingdom"}) | raw.isin({"uk", "united kingdom"})
-    return mask
-
-
-def _contains_predicate(column: str, raw_column: Optional[str] = None):
-    def predicate(frame: pd.DataFrame, value: object) -> pd.Series:
-        query = str(value).strip().lower()
-        mask = _series(frame, column).str.lower().str.contains(query, regex=False, na=False)
-        if raw_column:
-            mask |= _series(frame, raw_column).str.lower().str.contains(query, regex=False, na=False)
-        return mask
-    return predicate
-
-
-def _year_predicate(frame: pd.DataFrame, value: object) -> pd.Series:
-    text = str(value).strip()
-    years = _series(frame, "year").str.extract(r"^(\d{4})", expand=False).fillna("")
-    match = re.fullmatch(r"(\d{4})\s*-\s*(\d{4})", text)
-    if match:
-        start, end = match.groups()
-        if start > end:
-            raise ValueError(f"Invalid year range: {text}")
-        return (years >= start) & (years <= end)
-    if not re.fullmatch(r"\d{4}", text):
-        raise ValueError(f"Invalid year or year range: {text}")
-    return years == text
-
-
-def _gene_column(frame: pd.DataFrame, module: str) -> str:
-    aliases = {
-        "amr": ("gene", "Gene", "gene_name", "Element symbol"),
-        "vfdb": ("gene", "Gene", "gene_name"),
-        "plasmid": ("gene", "replicon", "Replicon", "plasmid", "Plasmid"),
-        "mutation": ("gene_symbol", "gene", "Mutation", "mutation"),
-    }[module]
-    for alias in aliases:
-        if alias in frame.columns:
-            return alias
-    lowered = {column.lower(): column for column in frame.columns}
-    for alias in aliases:
-        if alias.lower() in lowered:
-            return lowered[alias.lower()]
-    raise ValueError(f"No gene-name column found in the {module} table")
-
-
-def _gene_normalize(value: object) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(value).lower())
-
-
-def _gene_hit_sets(frame: pd.DataFrame, module: str, genes: list[str]) -> list[set[str]]:
-    column = _gene_column(frame, module)
-    if "accession" not in frame.columns:
-        raise ValueError(f"No accession column found in the {module} table")
-    vocabulary = _series(frame, column)
-    normalized_vocabulary = vocabulary.map(_gene_normalize)
-    normalized_genes = [_gene_normalize(gene) for gene in genes]
-    if any(not gene for gene in normalized_genes):
-        raise ValueError(f"Gene names in --{module} must contain letters or digits")
-    unknown = [
-        gene for gene, normalized in zip(genes, normalized_genes)
-        if not normalized_vocabulary.str.contains(normalized, regex=False, na=False).any()
-    ]
-    if unknown:
-        examples = sorted({value for value in vocabulary if value})[:8]
-        raise ValueError(
-            f"Unknown gene(s) in {module}_all.tsv: {', '.join(unknown)}. "
-            f"Examples: {', '.join(examples)}"
-        )
-    accessions = _series(frame, "accession").map(normalize_accession)
-    result = []
-    for normalized in normalized_genes:
-        mask = normalized_vocabulary.str.contains(normalized, regex=False, na=False)
-        result.append({
-            normalize_accession(accession)
-            for accession in accessions[mask]
-            if is_assembly_accession(accession)
-        })
-    return result
-
-
-def _combine_hit_sets(sets: list[set[str]], match_all: bool) -> set[str]:
-    if not sets:
-        return set()
-    if not match_all:
-        return set().union(*sets)
-    keys = [{accession_key(accession) for accession in values} for values in sets]
-    common = set.intersection(*keys) if keys else set()
-    return {
-        accession
-        for values in sets
-        for accession in values
-        if accession_key(accession) in common
-    }
-
-
-def _row_key_mask(frame: pd.DataFrame, accessions: set[str]) -> pd.Series:
-    if not accessions:
-        return pd.Series(False, index=frame.index)
-    normalized = _series(frame, "accession").map(normalize_accession)
-    exact = normalized.isin(accessions)
-    present = set(normalized)
-    exact_pairs = {
-        pair_key(accession) for accession in accessions
-        if accession in present and pair_key(accession)
-    }
-    fallback_pairs = {
-        pair_key(accession) for accession in accessions if pair_key(accession)
-    } - exact_pairs
-    mask = exact
-    if fallback_pairs:
-        for column in ("canonical_accession", "gca_accession", "gcf_accession"):
-            if column in frame.columns:
-                keys = _series(frame, column).map(pair_key)
-                mask |= keys.isin(fallback_pairs)
-    return mask
-
-
-def _apply_gene_filters(
-    frame: pd.DataFrame,
-    data_dir: Path,
-    args: argparse.Namespace,
-) -> pd.DataFrame:
-    active = [
-        (module, _parts(getattr(args, module)))
-        for module in ("amr", "vfdb", "plasmid", "mutation")
-        if getattr(args, module)
-    ]
-    if not active:
-        return frame
-    hit_sets = {}
-    for module, genes in active:
-        path = module_file(data_dir, module, gene=True)
-        if path is None:
-            raise FileNotFoundError(
-                f"The {module} table was not found in {data_dir}; install a complete ECLIPSE data bundle"
-            )
-        gene_frame = read_tsv(path)
-        hit_sets[module] = _gene_hit_sets(gene_frame, module, genes)
-        debug_step(
-            f"--{module} {','.join(genes)} ({len(gene_frame):,} annotation rows)",
-            frame,
-            args.debug,
-        )
-    if args.any:
-        accessions = set().union(*(set().union(*sets) for sets in hit_sets.values()))
-        result = frame[_row_key_mask(frame, accessions)]
-        debug_step("--any gene union", result, args.debug)
-        return result
-    for module, sets in hit_sets.items():
-        accessions = _combine_hit_sets(sets, match_all=True)
-        result = frame[_row_key_mask(frame, accessions)]
-        debug_step(f"--{module} ALL", result, args.debug)
-        frame = result
-    return frame
-
-
-def serialize(frame: pd.DataFrame, fmt: str) -> str:
-    if fmt == "accession":
-        return "".join(f"{value}\n" for value in _series(frame, "accession"))
-    if fmt == "tsv":
-        return frame.to_csv(sep="\t", index=False, lineterminator="\n")
-    if fmt == "csv":
-        return frame.to_csv(index=False, lineterminator="\n")
-    if fmt == "json":
-        return frame.to_json(orient="records", indent=2, force_ascii=False)
-    if fmt in SRA_FORMATS:
-        columns = {
-            "sra": ("sra_run", "sra", "run", "sra_accession"),
-            "biosample": ("biosample",),
-            "bioproject": ("bioproject",),
-        }[fmt]
-        values = set()
-        for column in columns:
-            for value in _series(frame, column):
-                for piece in str(value).split(","):
-                    piece = piece.strip()
-                    if piece and piece.upper() not in NA_VALUES and piece not in {"—", "-"}:
-                        values.add(piece)
-        return "".join(f"{value}\n" for value in sorted(values))
-    raise ValueError(f"Unknown format: {fmt}")
-
-
-def resolve_output_paths(base_output: str, formats: list[str]) -> dict[str, Path]:
-    path = Path(base_output)
-    text = str(path)
-    for extension in sorted(EXT_MAP.values(), key=len, reverse=True):
-        if text.endswith(extension):
-            text = text[: -len(extension)]
-            break
-    else:
-        if path.suffix in {".txt", ".tsv", ".csv", ".json"}:
-            text = str(path.with_suffix(""))
-    return {fmt: Path(text + EXT_MAP[fmt]) for fmt in formats}
-
-
-def _version_str() -> str:
+def _version_str():
     base = f"ECLIPSE-CLI v{__version__} — {__affiliation__}"
     try:
-        data_dir = find_data_dir()
-        if data_dir:
-            manifest = read_manifest(data_dir)
-            version_file = data_dir / "DATA_VERSION"
-            version = manifest.get("version") or (
-                version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else "unknown"
-            )
-            rows = manifest.get("rows")
-            base += f"\n Data version: {version}"
-            if rows:
-                base += f"  ({int(rows):,} master rows)"
-            base += f"  ({data_dir})"
+        d = find_data_dir()
+        if d:
+            version = _installed_data_version(d)
+            base += f"\n Data version: {version}  ({d})"
     except Exception:
         pass
     return base
 
 
-HELP_EPILOG = f"""
-{CO.GOLD}{CO.BOLD}  QUICK EXAMPLES{CO.RESET}
-
-  $ eclipse --st 131 --count
-  $ eclipse --lineage ST131 --country USA --source blood -o st131_blood.txt
-  $ eclipse --serotype O157:H7 --vfdb stx1,stx2 --count
-  $ eclipse --amr blaCTX-M-15,tetA --any --format tsv,accession -o esbl
-  $ eclipse --config query.json
-
-  eclipse --examples      Full example gallery
-  eclipse --about         Author and project information
-  eclipse init            Install or refresh the ECLIPSE data bundle
-"""
-
-EXAMPLES_GALLERY = f"""
-{CO.CYAN}{CO.BOLD}  ECLIPSE CLI — Example Queries{CO.RESET}
-
-  {CO.CYAN}$ eclipse --st 131 --count{CO.RESET}
-  {CO.CYAN}$ eclipse --phylogroup B2 --count{CO.RESET}
-  {CO.CYAN}$ eclipse --serotype O157:H7 --vfdb stx1,stx2 --count{CO.RESET}
-  {CO.CYAN}$ eclipse --fumc 14 --fimh 30 --count{CO.RESET}
-  {CO.CYAN}$ eclipse --amr blaCTX-M-15,tetA --any --count{CO.RESET}
-  {CO.CYAN}$ eclipse --plasmid IncFIA --count{CO.RESET}
-  {CO.CYAN}$ eclipse --mutation gyrA_S83L --count{CO.RESET}
-  {CO.CYAN}$ eclipse --country Ghana --source blood --year 2015-2025 --count{CO.RESET}
-  {CO.CYAN}$ eclipse --st 131 --format tsv,accession -o st131_results{CO.RESET}
-  {CO.CYAN}$ eclipse --lineage ST131 --country Japan --count{CO.RESET}
-"""
-
-ABOUT_TEXT = f"""
-{CO.CYAN}{CO.BOLD}  ECLIPSE — E. coli Library for Integrated Pathogen Surveillance and Epidemiology{CO.RESET}
-
-  Author:      {__author__}
-  Affiliation: {__affiliation__}
-  License:     {__license__}
-  Version:     v{__version__}
-
-  Web: https://argus-db.org/eclipse/
-  Source: https://github.com/bbeckley-hub/eclipse-cli
-"""
+# ---------------------------------------------------------------------------
+# --list
+# ---------------------------------------------------------------------------
 
 LIST_FIELDS = {
     "st": "mlst_st",
-    "phylogroup": "phylogroup",
     "serotype": "serotype",
-    "o": "o_type",
-    "h": "h_type",
-    "fumc": "fumc_type",
-    "fimh": "fimh_type",
+    "o_type": "serotype_o",
+    "h_type": "serotype_h",
+    "phylogroup": "phylogroup",
+    "fumc": "chtyper_fumc_type",
+    "fimh": "chtyper_fimh_type",
     "country": "country",
-    "continent": "continent",
     "region": "region",
     "source": "source",
     "host": "host",
     "year": "year",
+    "assembly_level": "assembly_level",
 }
 
 
 def cmd_list(field: str, data_dir: Path, top: int = 50) -> int:
-    column = LIST_FIELDS.get(field.lower())
-    if column is None:
-        log_error(f"Unknown field '{field}'. Available: {', '.join(sorted(LIST_FIELDS))}")
+    col = LIST_FIELDS.get(field.lower())
+    if not col:
+        log_error(f"Unknown field '{field}'.")
+        print(f"    Available: {', '.join(sorted(LIST_FIELDS))}", file=sys.stderr)
         return 1
-    frame = load_master(data_dir)
-    values = _series(frame, column).str.strip()
-    values = values[~values.str.upper().isin(NA_VALUES)]
+
+    df = load_master(data_dir)
+    if col not in df.columns:
+        log_error(f"Column '{col}' not found in master table.")
+        return 1
+
+    values = df[col].fillna("").astype(str).str.strip()
+    values = values[values != ""]
     counts = values.value_counts()
+
     print(f"{field}: {len(counts):,} unique values")
+    print("─" * 60)
     for value, count in counts.head(top).items():
         print(f"  {value:<40} {count:>10,}")
+    if len(counts) > top:
+        print(f"  ... and {len(counts) - top:,} more")
     return 0
 
 
-def _download_with_progress(url: str, destination: Path) -> None:
-    print(f"{C.CYAN}📥{C.RESET}  Downloading...", file=sys.stderr)
+# ---------------------------------------------------------------------------
+# init
+# ---------------------------------------------------------------------------
 
-    def hook(blocks: int, block_size: int, total_size: int) -> None:
+def _download_with_progress(url: str, dest: Path) -> None:
+    print(f"{C.CYAN}📥{C.RESET}  Downloading...", file=sys.stderr)
+    last_pct = -1
+
+    def _hook(blocks, block_size, total_size):
+        nonlocal last_pct
         if total_size <= 0:
             return
-        percent = min(100, int(100 * blocks * block_size / total_size))
-        print(f"    {percent:3d}%", file=sys.stderr, end="\r")
+        downloaded = blocks * block_size
+        pct = int(100 * downloaded / total_size)
+        if pct != last_pct and pct % 5 == 0:
+            mb_done = downloaded / 1_048_576
+            mb_total = total_size / 1_048_576
+            bar_len = 30
+            filled = int(bar_len * pct / 100)
+            bar = "█" * filled + "░" * (bar_len - filled)
+            print(
+                f"    {C.CYAN}{bar}{C.RESET}  {pct:3d}%  "
+                f"({mb_done:.1f}/{mb_total:.1f} MB)",
+                file=sys.stderr, end="\r",
+            )
+            last_pct = pct
 
-    urllib.request.urlretrieve(url, str(destination), reporthook=hook)
+    urllib.request.urlretrieve(url, str(dest), reporthook=_hook)
     print("", file=sys.stderr)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _latest_data_tag() -> Optional[str]:
     url = f"https://api.github.com/repos/{DATA_REPO}/releases?per_page=100"
     try:
-        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            releases = json.load(response)
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/vnd.github+json"}
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            releases = json.load(r)
     except Exception:
         return None
-    for release in releases:
-        tag = release.get("tag_name", "")
+    for rel in releases:
+        tag = rel.get("tag_name", "")
         if tag.startswith(DATA_TAG_PREFIX):
             return tag
     return None
 
 
 def _resolve_data_url(version: Optional[str]) -> tuple[str, str]:
-    if version and version.lower() not in {"latest", "main"}:
+    if version and version.lower() not in ("latest", "main"):
         tag = version.strip()
         if not tag.startswith("v") and not tag.startswith(DATA_TAG_PREFIX):
             tag = "v" + tag
         if not tag.startswith(DATA_TAG_PREFIX):
             tag = DATA_TAG_PREFIX + tag
-    else:
-        tag = _latest_data_tag()
+        base = (
+            f"https://github.com/{DATA_REPO}/releases/download/"
+            f"{tag}/{DATA_ASSET_NAME}"
+        )
+        return base, f"{base}.sha256"
+
+    tag = _latest_data_tag()
     if tag:
-        base = f"https://github.com/{DATA_REPO}/releases/download/{tag}/{DATA_ASSET_NAME}"
-    else:
-        base = f"https://github.com/{DATA_REPO}/releases/latest/download/{DATA_ASSET_NAME}"
-    return base, base + ".sha256"
+        base = (
+            f"https://github.com/{DATA_REPO}/releases/download/"
+            f"{tag}/{DATA_ASSET_NAME}"
+        )
+        return base, f"{base}.sha256"
+
+    base = (
+        f"https://github.com/{DATA_REPO}/releases/latest/download/"
+        f"{DATA_ASSET_NAME}"
+    )
+    return base, f"{base}.sha256"
 
 
 def _resolve_init_target(output: Optional[str]) -> Path:
     if output:
         return Path(output).expanduser().resolve()
-    environment = os.environ.get("ECLIPSE_DATA_DIR")
-    if environment:
-        return Path(environment).expanduser().resolve()
-    for candidate in _get_data_dir_candidates():
-        if _is_data_dir(candidate) and os.access(candidate, os.W_OK):
-            return candidate
-    xdg = _xdg_data_home()
-    return xdg if xdg else Path.home() / ".eclipse" / "data"
+
+    env = os.environ.get("ECLIPSE_DATA_DIR")
+    if env:
+        return Path(env).expanduser().resolve()
+
+    for candidate in _get_candidates():
+        try:
+            has_data = (
+                (candidate / "master" / "eclipse_master.tsv").exists()
+                or (candidate / "master" / "eclipse_master.tsv.gz").exists()
+            )
+            if has_data and os.access(candidate, os.W_OK):
+                return candidate
+        except (OSError, PermissionError):
+            continue
+
+    return Path.home() / ".eclipse" / "data"
 
 
 def _installed_data_version(target: Path) -> str:
-    version_file = target / "DATA_VERSION"
-    if version_file.is_file():
-        return version_file.read_text(encoding="utf-8").strip() or "unknown"
-    manifest = read_manifest(target)
-    return manifest.get("version") or "unknown"
+    """Read the DATA_VERSION marker.
+
+    Prefers DATA_VERSION.gz (wheel-installed layout) and falls back to a
+    plain DATA_VERSION file (dev checkouts, `eclipse init` installs).
+    """
+    for name in ("DATA_VERSION.gz", "DATA_VERSION"):
+        vf = target / name
+        if vf.exists():
+            try:
+                if name.endswith(".gz"):
+                    with gzip.open(vf, "rt") as f:
+                        return f.read().strip() or "unknown"
+                return vf.read_text().strip() or "unknown"
+            except OSError:
+                return "unknown"
+    return "unknown"
 
 
-def _verify_checksum(zip_path: Path, expected: str) -> None:
-    actual = sha256_file(zip_path)
-    if expected.strip().lower() != actual.lower():
-        raise ValueError(f"Checksum mismatch: expected {expected.strip()}, got {actual}")
+def cmd_init(argv):
+    output: Optional[str] = None
+    version: Optional[str] = None
+    force = False
+    from_file: Optional[Path] = None
+    quiet = False
+    allow_unverified = "--allow-unverified" in argv
 
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-o", "--output", "--path", "--data-dir"):
+            output = argv[i + 1]
+            i += 2
+        elif a in ("-v", "--version"):
+            version = argv[i + 1]
+            i += 2
+        elif a in ("-f", "--from-file"):
+            from_file = Path(argv[i + 1]).expanduser()
+            i += 2
+        elif a in ("--force", "--allow-unverified"):
+            if a == "--force":
+                force = True
+            i += 1
+        elif a in ("-q", "--quiet"):
+            quiet = True
+            i += 1
+        elif a in ("-h", "--help"):
+            print("""Usage: eclipse init [OPTIONS]
 
-def _safe_extract(zip_path: Path, target: Path) -> int:
-    with zipfile.ZipFile(zip_path, "r") as archive:
-        infos = archive.infolist()
-        paths = [PurePosixPath(info.filename) for info in infos]
-        if any(path.is_absolute() or ".." in path.parts for path in paths):
-            raise ValueError("Refusing to extract an archive with unsafe paths")
-        file_paths = [path for info, path in zip(infos, paths) if not info.is_dir()]
-        roots = {path.parts[0] for path in file_paths if len(path.parts) > 1}
-        strip_root = (
-            roots.pop()
-            if len(roots) == 1 and file_paths and all(len(path.parts) > 1 for path in file_paths)
-            else ""
-        )
-        count = 0
-        for info, path in zip(infos, paths):
-            parts = path.parts[1:] if strip_root and path.parts and path.parts[0] == strip_root else path.parts
-            if not parts:
-                continue
-            destination = target.joinpath(*parts)
-            if info.is_dir():
-                destination.mkdir(parents=True, exist_ok=True)
-                continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(info, "r") as source, destination.open("wb") as output:
-                while True:
-                    chunk = source.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    output.write(chunk)
-            count += 1
-        return count
+Download or refresh the ECLIPSE data bundle.
 
+Where does it write?
+  1. --output <path>
+  2. $ECLIPSE_DATA_DIR
+  3. Existing writable data location
+  4. ~/.eclipse/data
 
-def cmd_init(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="eclipse init", description="Install the ECLIPSE data bundle")
-    parser.add_argument("-o", "--output", "--path", "--data-dir", dest="output")
-    parser.add_argument("-v", "--version", dest="version")
-    parser.add_argument("-f", "--from-file", dest="from_file")
-    parser.add_argument("--force", action="store_true")
-    parser.add_argument("--allow-unverified", action="store_true")
-    parser.add_argument("-q", "--quiet", action="store_true")
-    args = parser.parse_args(argv)
-    target = _resolve_init_target(args.output)
-    if not args.quiet:
-        print_banner()
-    if _is_data_dir(target) and not args.force and not args.from_file and not args.version:
-        print(f"{C.GREEN}✓{C.RESET}  Data already installed at {target}", file=sys.stderr)
-        print(f"    Installed version: {_installed_data_version(target)}", file=sys.stderr)
-        return 0
-    target.mkdir(parents=True, exist_ok=True)
-    temporary_zip = None
-    try:
-        if args.from_file:
-            zip_path = Path(args.from_file).expanduser().resolve()
-            if not zip_path.is_file():
-                log_error(f"Local zip not found: {zip_path}")
-                return 1
-            sidecar = Path(str(zip_path) + ".sha256")
-            if sidecar.is_file():
-                _verify_checksum(zip_path, sidecar.read_text(encoding="utf-8").split()[0])
-                print(f"{C.GREEN}✓{C.RESET}  Checksum verified", file=sys.stderr)
-            elif args.allow_unverified:
-                log_warn(f"No checksum sidecar ({sidecar.name}); proceeding with --allow-unverified")
-            else:
-                log_error(f"No checksum sidecar ({sidecar.name}); refusing to install")
-                return 1
+Options:
+  -o, --output PATH       Install to PATH (default: auto)
+  -v, --version VERSION   Specific data version (default: latest)
+  -f, --from-file ZIP     Install from a local zip with .sha256 sidecar
+  --force                 Overwrite without asking
+  --allow-unverified      Skip checksum when the checksum file is missing
+  -q, --quiet             Suppress banner
+""")
+            return 0
         else:
-            zip_url, sha_url = _resolve_data_url(args.version)
-            print(f"{C.CYAN}📥{C.RESET}  Downloading ECLIPSE data", file=sys.stderr)
-            print(f"    URL: {zip_url}", file=sys.stderr)
-            temporary_dir = Path(tempfile.mkdtemp(prefix="eclipse-init-"))
-            temporary_zip = temporary_dir / DATA_ASSET_NAME
-            zip_path = temporary_zip
-            try:
-                _download_with_progress(zip_url, zip_path)
-            except Exception as error:
-                log_error(f"Download failed: {error}")
-                return 1
-            expected = None
-            try:
-                with urllib.request.urlopen(sha_url, timeout=30) as response:
-                    expected = response.read().decode().split()[0]
-            except Exception as error:
-                if not args.allow_unverified:
-                    log_error(f"Checksum file could not be downloaded: {error}")
-                    return 1
-                log_warn(f"Checksum unavailable; proceeding with --allow-unverified: {error}")
-            if expected is not None:
-                try:
-                    _verify_checksum(zip_path, expected)
-                except ValueError as error:
-                    log_error(str(error))
-                    return 1
-                print(f"{C.GREEN}✓{C.RESET}  Checksum verified", file=sys.stderr)
-        count = _safe_extract(zip_path, target)
-        if not _is_data_dir(target):
-            log_error("The archive did not contain a recognizable ECLIPSE data directory")
-            return 1
+            i += 1
+
+    target = _resolve_init_target(output)
+
+    if not quiet:
+        print_banner(quiet=False)
+
+    master_tsv = target / "master" / "eclipse_master.tsv"
+    master_gz = target / "master" / "eclipse_master.tsv.gz"
+    has_data = master_tsv.exists() or master_gz.exists()
+
+    if has_data and not force and from_file is None and version is None:
+        print(f"{C.GREEN}✓{C.RESET}  Data already installed at {target}",
+              file=sys.stderr)
+        print(f"    Installed version: {_installed_data_version(target)}",
+              file=sys.stderr)
         print(
-            f"{C.GREEN}✓{C.RESET}  Data installed → {target}\n"
-            f"    Version: {_installed_data_version(target)}\n    Files:   {count}",
+            f"    Use {C.CYAN}--force{C.RESET} to reinstall, "
+            f"or {C.CYAN}-v <version>{C.RESET} to install a specific version.",
             file=sys.stderr,
         )
+        print_footer(quiet, count_mode=True)
         return 0
-    except (OSError, ValueError, IndexError, zipfile.BadZipFile) as error:
-        log_error(str(error))
+
+    target.mkdir(parents=True, exist_ok=True)
+    tmp_zip: Optional[Path] = None
+
+    try:
+        if from_file is not None:
+            if not from_file.exists():
+                log_error(f"Local zip not found: {from_file}")
+                return 1
+            zip_path = from_file
+            print(
+                f"{C.CYAN}📦{C.RESET}  Installing from local file: {zip_path}",
+                file=sys.stderr,
+            )
+            sidecar = Path(str(from_file) + ".sha256")
+            if sidecar.exists():
+                expected = sidecar.read_text().split()[0].strip()
+                actual = _sha256(zip_path)
+                if expected.lower() != actual.lower():
+                    log_error("Checksum mismatch — file may be corrupted")
+                    return 1
+                print(f"{C.GREEN}✓{C.RESET}  Checksum verified",
+                      file=sys.stderr)
+            elif allow_unverified:
+                log_warn(
+                    f"No checksum sidecar ({sidecar.name}) — proceeding "
+                    "without verification (--allow-unverified)"
+                )
+            else:
+                log_error(
+                    f"No checksum sidecar ({sidecar.name}) — refusing to install"
+                )
+                print(
+                    f"    Create it with: {C.CYAN}sha256sum {zip_path} > "
+                    f"{sidecar}{C.RESET}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            zip_url, sha_url = _resolve_data_url(version)
+            print(f"{C.CYAN}📥{C.RESET}  Downloading ECLIPSE data",
+                  file=sys.stderr)
+            print(f"    {C.DIM}URL:    {zip_url}{C.RESET}", file=sys.stderr)
+            print(f"    {C.DIM}Target: {target}{C.RESET}", file=sys.stderr)
+            print("", file=sys.stderr)
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix="eclipse-init-"))
+            zip_path = tmp_dir / DATA_ASSET_NAME
+
+            try:
+                _download_with_progress(zip_url, zip_path)
+            except urllib.error.HTTPError as e:
+                log_error(f"Download failed: HTTP {e.code}")
+                if e.code == 404:
+                    print("    The release or asset does not exist.",
+                          file=sys.stderr)
+                    print(
+                        f"    Check: https://github.com/{DATA_REPO}/releases",
+                        file=sys.stderr,
+                    )
+                return 1
+            except Exception as e:
+                log_error(f"Download failed: {e}")
+                return 1
+
+            try:
+                with urllib.request.urlopen(sha_url, timeout=30) as r:
+                    expected = r.read().decode().split()[0].strip()
+                actual = _sha256(zip_path)
+                if expected.lower() != actual.lower():
+                    log_error("Checksum mismatch — download may be corrupted")
+                    return 1
+                print(f"{C.GREEN}✓{C.RESET}  Checksum verified",
+                      file=sys.stderr)
+            except Exception:
+                if allow_unverified:
+                    log_warn("Checksum not available — proceeding "
+                             "(--allow-unverified)")
+                else:
+                    log_error("Checksum file could not be downloaded — aborting")
+                    print(
+                        f"    Re-run with {C.CYAN}--allow-unverified{C.RESET} "
+                        "to skip checksum verification.",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+            tmp_zip = zip_path
+
+        print(f"{C.CYAN}📂{C.RESET}  Extracting...", file=sys.stderr)
+        with zipfile.ZipFile(zip_path, "r") as z:
+            names = z.namelist()
+            z.extractall(target)
+
+        installed_version = _installed_data_version(target)
+
+        if not master_tsv.exists() and not master_gz.exists():
+            log_error("Zip extracted, but master/eclipse_master.tsv is missing")
+            return 1
+
+        n_files = len([n for n in names if not n.endswith("/")])
+        total_bytes = sum(
+            (target / n).stat().st_size for n in names if (target / n).is_file()
+        )
+        total_mb = total_bytes / 1_048_576
+
+        print(
+            f"{C.GREEN}✓{C.RESET}  Data installed → {target}\n"
+            f"    Version: {installed_version}\n"
+            f"    Files:   {n_files}\n"
+            f"    Size:    {total_mb:.1f} MB",
+            file=sys.stderr,
+        )
+        print_footer(quiet, count_mode=True)
+        return 0
+
+    except zipfile.BadZipFile:
+        log_error("Downloaded file is not a valid zip")
+        return 1
+    except Exception as e:
+        log_error(f"Unexpected error: {e}")
         return 1
     finally:
-        if temporary_zip and temporary_zip.exists():
+        if tmp_zip and tmp_zip.exists():
             try:
-                temporary_zip.unlink()
-                temporary_zip.parent.rmdir()
-            except OSError:
+                tmp_zip.unlink()
+                tmp_zip.parent.rmdir()
+            except Exception:
                 pass
 
 
-def _config_attr(key: str, args: argparse.Namespace, valid_keys: list[str]) -> Optional[str]:
-    normalized = key.strip().lower().replace("-", "_")
-    if hasattr(args, normalized):
-        return normalized
-    for candidate in valid_keys:
-        if normalized == candidate.lower().replace("-", "_"):
-            return candidate
-    compact = re.sub(r"[^a-z0-9_]+", "", normalized)
-    for candidate in valid_keys:
-        if compact == re.sub(r"[^a-z0-9_]+", "", candidate.lower().replace("-", "_")):
-            return candidate
-    return None
+# ---------------------------------------------------------------------------
+# Config helpers
+# ---------------------------------------------------------------------------
+
+STRING_FILTER_KEYS = {
+    "st", "fumc", "fimh", "serotype", "o_type", "h_type", "phylogroup",
+    "country", "region", "source", "host", "year",
+    "amr", "vir", "plasmid", "mutation", "lineage", "format",
+}
 
 
-def _cli_given_dests(argv: list[str], parser: argparse.ArgumentParser) -> set[str]:
-    flag_map = {}
-    for action in parser._actions:
-        if action.dest == "help":
-            continue
-        for option in action.option_strings:
-            flag_map[option.split("=", 1)[0]] = action.dest
-    given = set()
-    for token in argv:
-        option = token.split("=", 1)[0]
-        if option in flag_map:
-            given.add(flag_map[option])
-    return given
+def _apply_config(cfg, args):
+    for k, v in cfg.items():
+        key = k.replace("-", "_")
+        if key == "not_st":
+            key = "not_st"
+        if not hasattr(args, key):
+            log_error(f"Unknown config key '{k}'")
+            sys.exit(1)
+        if key in ("any", "crab", "complete_only", "has_st",
+                   "has_serotype", "has_chtyper"):
+            setattr(args, key, bool(v))
+        elif key in STRING_FILTER_KEYS:
+            if isinstance(v, list):
+                v = ",".join(str(x) for x in v)
+            setattr(args, key, str(v))
+        else:
+            setattr(args, key, v)
 
 
-def _apply_config(
-    config: dict,
-    args: argparse.Namespace,
-    parser: argparse.ArgumentParser,
-    cli_override: set[str],
-) -> set[str]:
-    valid_keys = [action.dest for action in parser._actions if action.dest != "help"]
-    string_keys = {
-        "st", "phylogroup", "serotype", "o", "h", "fumc", "fimh",
-        "amr", "vfdb", "plasmid", "mutation", "country", "continent",
-        "region", "source", "host", "year", "lineage", "format", "output",
-    }
-    configured = set()
-    for key, value in config.items():
-        attribute = _config_attr(key, args, valid_keys)
-        if attribute is None:
-            raise ValueError(f"Unknown config key '{key}'. Valid keys: {', '.join(sorted(valid_keys))}")
-        if attribute in cli_override:
-            log_info(f"CLI flag overrides config for '{key}'")
-            continue
-        if attribute in string_keys:
-            value = ",".join(str(item).strip() for item in value) if isinstance(value, list) else str(value).strip()
-        setattr(args, attribute, value)
-        configured.add(attribute)
-    return configured
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+LINEAGE_SIGNATURES = {
+    "ST131": {"st": "131"},
+    "ST131-H30": {"st": "131", "fimh": "30"},
+    "ST73": {"st": "73"},
+    "ST95": {"st": "95"},
+    "ST69": {"st": "69"},
+    "ST10": {"st": "10"},
+    "ST405": {"st": "405"},
+    "ST648": {"st": "648"},
+    "ST410": {"st": "410"},
+    "ST38": {"st": "38"},
+    "ST12": {"st": "12"},
+    "ST127": {"st": "127"},
+    "ST1193": {"st": "1193"},
+}
 
 
-def _apply_lineage(args: argparse.Namespace, cli_given: set[str], configured: set[str]) -> None:
-    if not args.lineage:
-        return
-    key = args.lineage.upper().replace("-", "").replace("_", "")
-    signature = LINEAGE_SIGNATURES.get(key)
-    if signature is None:
-        raise ValueError(f"Unknown lineage '{args.lineage}'. Available: {', '.join(LINEAGE_SIGNATURES)}")
-    log_info(f"Applying lineage signature: {args.lineage}")
-    for field, value in signature.items():
-        if field not in cli_given and field not in configured:
-            setattr(args, field, value)
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
 
+    if argv and argv[0] in ("init", "setup"):
+        sys.exit(cmd_init(argv[1:]))
 
-def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="ECLIPSE CLI — query Escherichia coli genomes from your terminal.",
+        description="🧬 ECLIPSE CLI — query E. coli genomes from your terminal.",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--config", "-c", help="JSON config file with query parameters")
-    parser.add_argument("--data-dir", default=None, help="Path to the ECLIPSE data directory")
-    parser.add_argument("--debug", action="store_true", help="Show row counts after each filter")
-    parser.add_argument("--quiet", "-q", action="store_true", help="Suppress banner and footer")
-    parser.add_argument("--examples", action="store_true", help="Print example queries and exit")
-    parser.add_argument("--about", action="store_true", help="Print project information and exit")
-    parser.add_argument("--list", metavar="FIELD", help="List values for a master-table field")
+
+    parser.add_argument("--config", "-c", help="JSON config file with query parameters.")
+    parser.add_argument(
+        "--data-dir", default=None,
+        help="Path to ECLIPSE data directory (default: auto-detect)",
+    )
+    parser.add_argument("--debug", action="store_true",
+                        help="Show row counts after each filter.")
+    parser.add_argument(
+        "--lineage",
+        help="Pre-defined E. coli lineage shortcut (ST131, ST131-H30, ST73, "
+             "ST95, ST69, ST10, ST405, ST648, ST410, ST38, ST12, ST127, ST1193)",
+    )
+    parser.add_argument("--quiet", "-q", action="store_true",
+                        help="Suppress banner and footer.")
+    parser.add_argument("--examples", action="store_true",
+                        help="Print example gallery and exit.")
+    parser.add_argument("--about", action="store_true",
+                        help="Print author and citation info and exit.")
+    parser.add_argument("--list", metavar="FIELD",
+                        help="List unique values for a field and exit.")
     parser.add_argument("--version", action="version", version=_version_str())
 
-    typing = parser.add_argument_group("Typing filters")
-    typing.add_argument("--st", help="MLST sequence type (131 or ST131)")
-    typing.add_argument("--phylogroup", help="Clermont phylogroup (A, B1, B2, C, D, E, F)")
-    typing.add_argument("--serotype", help="Full serotype (for example O157:H7)")
-    typing.add_argument("--o", help="O-antigen only (for example 157 or O157)")
-    typing.add_argument("--h", help="H-flagellin only (for example 4 or H4)")
-    typing.add_argument("--fumc", help="fumC allele (for example 14 or fumC14)")
-    typing.add_argument("--fimh", help="fimH type (for example 30 or fimH30)")
-    typing.add_argument("--lineage", help="Pre-defined lineage signature (for example ST131)")
+    grp_type = parser.add_argument_group("Typing filters")
+    grp_type.add_argument("--st", help="MLST sequence type (e.g., 131)")
+    grp_type.add_argument("--fumc", help="CHTyper FumC type (e.g., 11 or fumC11)")
+    grp_type.add_argument("--fimh", help="CHTyper FimH type (e.g., 30 or fimH30)")
+    grp_type.add_argument("--serotype", help="Serotype (e.g., O25:H4, O153, H21)")
+    grp_type.add_argument("--o-type", dest="o_type", help="O antigen (e.g., O25)")
+    grp_type.add_argument("--h-type", dest="h_type", help="H antigen (e.g., H4)")
+    grp_type.add_argument("--phylogroup", help="Clermont phylogroup (A, B1, B2, D, E, F)")
 
-    genes = parser.add_argument_group("Gene content")
-    genes.add_argument("--amr", help="AMR gene(s), comma-separated")
-    genes.add_argument("--vfdb", help="VFDB virulence gene(s), comma-separated")
-    genes.add_argument("--plasmid", help="Plasmid replicon(s), comma-separated")
-    genes.add_argument("--mutation", help="Point mutation(s), comma-separated")
-    genes.add_argument("--any", action="store_true", help="Match ANY requested gene instead of ALL")
+    grp_meta = parser.add_argument_group("Epidemiological metadata")
+    grp_meta.add_argument("--country", help="Country of origin")
+    grp_meta.add_argument("--region", help="Region or continent")
+    grp_meta.add_argument("--source", help="Isolation source (e.g., blood, urine)")
+    grp_meta.add_argument("--host", help="Host species")
+    grp_meta.add_argument("--year", help="Collection year or range (e.g., 2019, 2015-2023)")
 
-    metadata = parser.add_argument_group("Epidemiological metadata")
-    metadata.add_argument("--country", help="Country of origin")
-    metadata.add_argument("--continent", help="Continent (Africa, Europe, Asia, ...)")
-    metadata.add_argument("--region", help="Region or sub-country location")
-    metadata.add_argument("--source", help="Isolation source (for example blood)")
-    metadata.add_argument("--host", help="Host species")
-    metadata.add_argument("--year", help="Collection year or range (2019 or 2015-2023)")
-    metadata.add_argument("--has-sra", action="store_true", help="Only rows with an SRA run column value")
+    grp_gene = parser.add_argument_group("Gene content")
+    grp_gene.add_argument("--amr", help="AMR gene(s), comma-separated")
+    grp_gene.add_argument("--vir", help="Virulence gene(s), comma-separated")
+    grp_gene.add_argument("--plasmid", help="Plasmid replicon(s), comma-separated")
+    grp_gene.add_argument("--mutation", help="Mutation(s), comma-separated")
+    grp_gene.add_argument("--any", action="store_true",
+                          help="Match ANY of the given genes (default: ALL)")
+    grp_gene.add_argument("--crab", action="store_true",
+                          help="Carbapenemase-producing: acquired KPC/NDM/VIM/IMP/OXA-48-like")
 
-    output = parser.add_argument_group("Output options")
-    output.add_argument("--format", "-f", default="accession", help="Comma-separated output formats")
-    output.add_argument("--output", "-o", default="stdout", help="Output base path")
-    output.add_argument("--count", action="store_true", help="Print only the matching row count")
-    return parser
+    grp_qc = parser.add_argument_group("Quality filters")
+    grp_qc.add_argument("--complete-only", action="store_true",
+                        help="Only Complete Genome assemblies")
+    grp_qc.add_argument("--min-completeness", type=float,
+                        help="Minimum CheckM completeness")
+    grp_qc.add_argument("--max-contamination", type=float,
+                        help="Maximum CheckM contamination")
+    grp_qc.add_argument("--has-st", action="store_true",
+                        help="Only genomes with an MLST ST assigned")
+    grp_qc.add_argument("--has-serotype", action="store_true",
+                        help="Only genomes with a serotype assigned")
+    grp_qc.add_argument("--has-chtyper", action="store_true",
+                        help="Only genomes with a CHTyper FumC/FimH result")
 
+    grp_bool = parser.add_argument_group(
+        "Boolean logic",
+        "Comma means OR within a flag. --not-<field> excludes any listed value."
+    )
+    for _bf in (
+        "st", "fumc", "fimh", "serotype", "o_type", "h_type", "phylogroup",
+        "country", "region", "source", "host", "year",
+        "amr", "vir", "plasmid", "mutation",
+    ):
+        grp_bool.add_argument(
+            "--not-" + _bf.replace("_", "-"),
+            dest="not_" + _bf, default=None,
+            help=f"Exclude genomes whose --{_bf.replace('_', '-')} matches",
+        )
+    grp_bool.add_argument("--not-crab", dest="not_crab", action="store_true",
+                          help="Exclude carbapenemase-producing genomes")
 
-def main(argv: Optional[list[str]] = None) -> int:
-    if argv is None:
-        argv = sys.argv[1:]
-    if argv and argv[0] in {"init", "setup"}:
-        return cmd_init(argv[1:])
-    parser = _build_parser()
+    grp_out = parser.add_argument_group("Output options")
+    grp_out.add_argument(
+        "--format", "-f", default="accession",
+        help="Output format(s), comma-separated: accession, tsv, csv, json, "
+             "biosample, bioproject. Default: accession.",
+    )
+    grp_out.add_argument("--output", "-o", default="stdout",
+                         help="Output base path (extension added per format)")
+    grp_out.add_argument("--count", action="store_true",
+                         help="Only print the number of matching genomes")
+
     args = parser.parse_args(argv)
+
     if args.examples:
-        print_banner(args.quiet)
+        print_banner(quiet=args.quiet)
         print(EXAMPLES_GALLERY)
         print_footer(args.quiet, count_mode=True)
-        return 0
+        sys.exit(0)
+
     if args.about:
-        print_banner(args.quiet)
+        print_banner(quiet=args.quiet)
         print(ABOUT_TEXT)
         print_footer(args.quiet, count_mode=True)
-        return 0
+        sys.exit(0)
 
-    cli_given = _cli_given_dests(argv, parser)
-    configured = set()
-    try:
-        if args.config:
-            config_path = Path(args.config)
-            if not config_path.is_file():
-                raise ValueError(f"Config file not found: {config_path}")
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("Config must contain a JSON object")
-            configured = _apply_config(config, args, parser, cli_given)
-            log_info(f"Loaded config from {config_path}")
-        _apply_lineage(args, cli_given, configured)
-        formats = [part.strip().lower() for part in str(args.format).split(",") if part.strip()]
-        unknown = [fmt for fmt in formats if fmt not in VALID_FORMATS]
-        if unknown:
-            raise ValueError(f"Unknown format(s): {', '.join(unknown)}. Valid: {', '.join(sorted(VALID_FORMATS))}")
-        if not formats:
-            formats = ["accession"]
-    except (OSError, ValueError, json.JSONDecodeError) as error:
-        log_error(str(error))
-        return 1
+    if args.config:
+        cp = Path(args.config)
+        if not cp.exists():
+            log_error(f"Config file {cp} not found.")
+            sys.exit(1)
+        with open(cp) as f:
+            cfg = json.load(f)
+        log_info(f"Loaded config from {cp}")
+        _apply_config(cfg, args)
 
-    has_filter = any([
-        args.st, args.phylogroup, args.serotype, args.o, args.h, args.fumc, args.fimh,
-        args.amr, args.vfdb, args.plasmid, args.mutation,
-        args.country, args.continent, args.region, args.source, args.host, args.year,
-        args.has_sra, args.lineage,
-    ])
-    if not has_filter and not args.count and args.output == "stdout" and not args.list:
-        print_banner(args.quiet)
-        print(parser.format_help())
-        print(f"\n{C.YELLOW}💡  Try: eclipse --st 131 --count{C.RESET}", file=sys.stderr)
-        return 0
+    formats = [f.strip().lower() for f in str(args.format).split(",") if f.strip()]
+    for f in formats:
+        if f not in VALID_FORMATS:
+            log_error(f"Unknown format '{f}'. Valid: {', '.join(sorted(VALID_FORMATS))}")
+            sys.exit(1)
+    if not formats:
+        formats = ["accession"]
 
     data_dir = find_data_dir(args.data_dir)
     if data_dir is None:
         log_error("ECLIPSE data not found.")
         print("    Searched:", file=sys.stderr)
-        for candidate in _get_data_dir_candidates(args.data_dir):
-            print(f"      • {candidate}", file=sys.stderr)
-        print(f"    Run {C.CYAN}eclipse init{C.RESET} or set ECLIPSE_DATA_DIR.", file=sys.stderr)
-        return 1
+        for c in _get_candidates(args.data_dir):
+            print(f"      • {c}", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("    Fix one of these ways:", file=sys.stderr)
+        print(f"      {C.CYAN}export ECLIPSE_DATA_DIR=/path/to/data{C.RESET}",
+              file=sys.stderr)
+        print(f"      {C.CYAN}eclipse init{C.RESET}",
+              file=sys.stderr)
+        print(f"      {C.CYAN}pip install --force-reinstall eclipse-cli{C.RESET}",
+              file=sys.stderr)
+        sys.exit(1)
+
     if args.list:
-        return cmd_list(args.list, data_dir)
-    if not args.quiet:
-        print_banner()
-    try:
-        log_loading(f"Loading ECLIPSE master table from {data_dir}")
-        frame = load_master(data_dir)
-        debug_step("Initial load", frame, args.debug)
-        filter_specs = [
-            ("st", _exact_predicate("mlst_st", _norm_st)),
-            ("phylogroup", _exact_predicate("phylogroup", _norm_phylogroup)),
-            ("serotype", _exact_predicate("serotype", _norm_serotype)),
-            ("o", _exact_predicate("o_type", _norm_o)),
-            ("h", _exact_predicate("h_type", _norm_h)),
-            ("fumc", _exact_predicate("fumc_type", _norm_fumc)),
-            ("fimh", _exact_predicate("fimh_type", _norm_fimh)),
-            ("country", _country_predicate),
-            ("continent", _exact_predicate("continent", lambda value: str(value).strip().lower())),
-            ("region", _contains_predicate("region")),
-            ("source", _contains_predicate("source", "source_raw")),
-            ("host", _contains_predicate("host")),
-            ("year", _year_predicate),
-        ]
-        for name, predicate in filter_specs:
-            value = getattr(args, name)
-            if value:
-                frame = _apply_or(frame, value, predicate, f"--{name} {value}", args.debug)
-        if args.has_sra:
-            if not any(column in frame.columns for column in ("sra_run", "sra", "run", "sra_accession")):
-                raise ValueError("--has-sra requires an SRA run column in the master table")
-            sra = _series(frame, "sra_run") if "sra_run" in frame.columns else _series(frame, "sra")
-            frame = frame[sra.str.strip().ne("") & ~sra.str.strip().str.upper().isin(NA_VALUES)]
-            debug_step("--has-sra", frame, args.debug)
-        frame = _apply_gene_filters(frame, data_dir, args)
-    except (OSError, ValueError, KeyError) as error:
-        log_error(str(error))
-        return 1
+        sys.exit(cmd_list(args.list, data_dir))
+
+    if args.lineage:
+        key = args.lineage.upper().replace("-", " ").strip()
+        sig = None
+        for k, v in LINEAGE_SIGNATURES.items():
+            if k.upper().replace("-", " ") == key:
+                sig = v
+                break
+        if sig is None:
+            log_error(f"Unknown lineage '{args.lineage}'.")
+            print(f"    Available: {', '.join(LINEAGE_SIGNATURES)}",
+                  file=sys.stderr)
+            sys.exit(1)
+        log_info(f"Applying lineage signature: {args.lineage}")
+        if not args.st and "st" in sig:
+            args.st = sig["st"]
+        if not args.fimh and "fimh" in sig:
+            args.fimh = sig["fimh"]
+        if not args.serotype and "serotype" in sig:
+            args.serotype = sig["serotype"]
+        if not args.phylogroup and "phylogroup" in sig:
+            args.phylogroup = sig["phylogroup"]
+
+    has_filter = any([
+        args.st, args.fumc, args.fimh, args.serotype, args.o_type, args.h_type,
+        args.phylogroup, args.country, args.region, args.source, args.host,
+        args.year, args.amr, args.vir, args.plasmid, args.mutation,
+        args.crab, args.complete_only, args.min_completeness,
+        args.max_contamination, args.has_st, args.has_serotype,
+        args.has_chtyper,
+        any(getattr(args, "not_" + f) for f in (
+            "st", "fumc", "fimh", "serotype", "o_type", "h_type",
+            "phylogroup", "country", "region", "source", "host", "year",
+            "amr", "vir", "plasmid", "mutation",
+        )),
+        args.not_crab,
+    ])
+
+    if not has_filter and not args.count and args.output == "stdout":
+        print_banner(quiet=args.quiet)
+        print(parser.format_help())
+        print(f"\n{C.YELLOW}💡  Add a filter, e.g.:{C.RESET}", file=sys.stderr)
+        print(f"      {C.CYAN}eclipse --st 131 --count{C.RESET}", file=sys.stderr)
+        print(f"      {C.CYAN}eclipse --phylogroup B2 --count{C.RESET}",
+              file=sys.stderr)
+        print(f"\n   {C.CYAN}eclipse --examples{C.RESET} for a full gallery.\n",
+              file=sys.stderr)
+        sys.exit(0)
+
+    if not args.quiet and _supports_color(sys.stderr):
+        print_banner(quiet=False)
+
+    log_loading("Loading ECLIPSE master table...")
+    df = load_master(data_dir)
+    debug_step("Initial load", df, args.debug)
+
+    # Typing / metadata positive filters
+    for _f in (
+        "st", "fumc", "fimh", "serotype", "o_type", "h_type", "phylogroup",
+        "country", "region", "source", "host", "year",
+    ):
+        _val = getattr(args, _f)
+        if _val:
+            df = apply_or(df, _f, _val, debug=args.debug)
+
+    # Gene filters
+    if args.crab:
+        df = filter_crab(df, data_dir, debug=args.debug)
+    if args.amr:
+        df = filter_amr(df, data_dir, args.amr, match_all=not args.any,
+                        debug=args.debug)
+    if args.vir:
+        df = filter_vir(df, data_dir, args.vir, match_all=not args.any,
+                        debug=args.debug)
+    if args.plasmid:
+        df = filter_plasmid(df, data_dir, args.plasmid,
+                            match_all=not args.any, debug=args.debug)
+    if args.mutation:
+        df = filter_mutation(df, data_dir, args.mutation,
+                             match_all=not args.any, debug=args.debug)
+
+    # Quality filters
+    if args.complete_only:
+        df = filter_complete(df, args.debug)
+    if args.min_completeness:
+        df = filter_min_completeness(df, args.min_completeness, args.debug)
+    if args.max_contamination:
+        df = filter_max_contamination(df, args.max_contamination, args.debug)
+    if args.has_st:
+        df = filter_has_st(df, args.debug)
+    if args.has_serotype:
+        df = filter_has_serotype(df, args.debug)
+    if args.has_chtyper:
+        df = filter_has_chtyper(df, args.debug)
+
+    # NOT filters
+    for _f in (
+        "st", "fumc", "fimh", "serotype", "o_type", "h_type", "phylogroup",
+        "country", "region", "source", "host", "year",
+        "amr", "vir", "plasmid", "mutation",
+    ):
+        _val = getattr(args, "not_" + _f, None)
+        if _val:
+            df = apply_not(df, _f, _val, data_dir, debug=args.debug)
+    if args.not_crab:
+        df = apply_not(df, "crab", "", data_dir, debug=args.debug)
 
     if args.count:
-        print(f"{len(frame):,}", flush=True)
+        print(f"{len(df):,}", flush=True)
         print_footer(args.quiet, count_mode=True)
-        return 0
-    if frame.empty:
-        log_warn("Found 0 matching accessions; try removing a filter or run with --debug")
+        sys.exit(0)
+
+    if len(df) == 0:
+        log_zero()
         print_footer(args.quiet, count_mode=True)
-        return 0
-    log_found(len(frame))
+        sys.exit(0)
+
+    log_found(len(df))
+
     if args.output == "stdout" and len(formats) > 1:
         log_error("Please specify --output (-o) when requesting multiple formats.")
-        return 1
+        sys.exit(1)
+
     if args.output == "stdout":
-        sys.stdout.write(serialize(frame, formats[0]))
-        return 0
-    try:
+        print(serialize(df, formats[0]))
+        if not args.quiet:
+            print(
+                f"{C.GRAY}    (streamed {len(df):,} rows to stdout · "
+                f"{formats[0]}){C.RESET}",
+                file=sys.stderr,
+            )
+    else:
         paths = resolve_output_paths(args.output, formats)
         for fmt, path in paths.items():
-            content = serialize(frame, fmt)
-            if fmt in SRA_FORMATS and not content.strip():
-                log_warn(f"Skipping '{path}' — no {fmt} accessions in the selected rows")
+            content = serialize(df, fmt)
+            if fmt in ("biosample", "bioproject") and not content.strip():
+                log_warn(f"Skipping '{path}' — 0 {fmt} accessions")
                 continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-            count = len(content.strip().splitlines()) if fmt in SRA_FORMATS else len(frame)
+            count = len(df) if fmt not in ("biosample", "bioproject") else len(
+                content.strip().split("\n")
+            )
+            path.write_text(content)
             log_write(path, count, fmt)
-    except (OSError, ValueError) as error:
-        log_error(str(error))
-        return 1
-    print_footer(args.quiet)
-    return 0
+
+    print_footer(args.quiet, count_mode=False)
 
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        main()
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        raise SystemExit(0)
+        sys.exit(0)
     except KeyboardInterrupt:
         print(f"\n{C.YELLOW}⚠️   Interrupted.{C.RESET}", file=sys.stderr)
-        raise SystemExit(130)
+        sys.exit(130)

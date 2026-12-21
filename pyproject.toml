@@ -5,34 +5,85 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "eclipse-cli"
 version = "0.1.0"
-description = "Command-line interface for the ECLIPSE Escherichia coli genomic surveillance database"
-readme = "README.md"
+description = "Command-line interface for querying the ECLIPSE Escherichia coli genomic surveillance database"
+readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.9"
 license = "MIT"
 authors = [
     {name = "Brown Beckley", email = "brownbeckley94@gmail.com"},
 ]
-keywords = ["bioinformatics", "genomics", "escherichia-coli", "surveillance", "cli"]
+maintainers = [
+    {name = "Brown Beckley", email = "brownbeckley94@gmail.com"},
+]
+keywords = [
+    "bioinformatics", "genomics", "escherichia-coli", "e-coli", "ecoli",
+    "amr", "antimicrobial-resistance", "surveillance", "genomic-epidemiology",
+    "mlst", "chtyper", "serotype", "phylogroup",
+    "amrfinderplus", "vfdb", "plasmidfinder", "mutation",
+    "argus", "eskape", "cli", "reproducible-research",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Healthcare Industry",
+    "Natural Language :: English",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
 dependencies = [
     "pandas>=1.5.0",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "build>=1.0",
+    "twine>=5.0",
     "pytest>=7.0",
+    "ruff>=0.1",
 ]
 
 [project.scripts]
 eclipse = "eclipse_cli:main"
 
 [project.urls]
-Homepage = "https://argus-db.org/eclipse/"
-Documentation = "https://github.com/bbeckley-hub/eclipse-cli"
-Repository = "https://github.com/bbeckley-hub/eclipse-cli"
-"Bug Tracker" = "https://github.com/bbeckley-hub/eclipse-cli/issues"
+Homepage       = "https://argus-db.org/eclipse/"
+Documentation  = "https://argus-db.org/eclipse/docs"
+Repository     = "https://github.com/bbeckley-hub/eclipse-cli"
+"Bug Tracker"  = "https://github.com/bbeckley-hub/eclipse-cli/issues"
+Changelog      = "https://github.com/bbeckley-hub/eclipse-cli/blob/main/CHANGELOG.md"
+PyPI           = "https://pypi.org/project/eclipse-cli/"
 
 [tool.setuptools]
-py-modules = ["eclipse_cli", "eclipse_data"]
+py-modules = ["eclipse_cli"]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+[tool.setuptools.data-files]
+"share/eclipse/data"                 = ["data/DATA_VERSION.gz"]
+"share/eclipse/data/accessions"      = ["data/accessions/ecoli_accessions.txt.gz"]
+"share/eclipse/data/chtype"          = ["data/chtype/chtyper_all.tsv.gz"]
+"share/eclipse/data/gene_annotation" = [
+    "data/gene_annotation/amr_all.tsv.gz",
+    "data/gene_annotation/amr_gene_freq.tsv.gz",
+    "data/gene_annotation/mutation_all.tsv.gz",
+    "data/gene_annotation/plasmid_all.tsv.gz",
+    "data/gene_annotation/plasmid_gene_freq.tsv.gz",
+    "data/gene_annotation/vfdb_all.tsv.gz",
+    "data/gene_annotation/vfdb_gene_freq.tsv.gz",
+]
+"share/eclipse/data/master"          = ["data/master/eclipse_master.tsv.gz"]
+"share/eclipse/data/metadata"        = ["data/metadata/eclipse_metadata.tsv.gz"]
+"share/eclipse/data/mlst"            = ["data/mlst/mlst_all.tsv.gz"]
+"share/eclipse/data/phylogroup"      = ["data/phylogroup/phylogroup_all.tsv.gz"]
+"share/eclipse/data/serotype"        = ["data/serotype/serotype_all.tsv.gz"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
