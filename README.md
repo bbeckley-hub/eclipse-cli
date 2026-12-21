@@ -34,3 +34,14 @@ eclipse init --from-file eclipse_data_all.zip --output /path/to/install
 The bundle script writes a deterministic ZIP and a newly computed `eclipse_data_all.zip.sha256` sidecar. `eclipse init` verifies the sidecar by default; a mismatch is fatal. `--allow-unverified` is available only for an explicitly accepted unverified install.
 
 Data, archives, generated master tables, and build artifacts are intentionally not committed to this repository.
+
+## Docker
+
+The Dockerfile builds a code-only image. Mount the extracted ECLIPSE data directory at `/data` when running a query:
+
+```bash
+docker build -t eclipse-cli .
+docker run --rm -v "$PWD/data/eclipse_data_all:/data:ro" eclipse-cli --st 131 --count --quiet
+```
+
+The image sets `ECLIPSE_DATA_DIR=/data`; an explicit `--data-dir` can be used instead. No dataset is baked into the image.
