@@ -4,7 +4,7 @@ ECLIPSE CLI queries the *Escherichia coli* Library for Integrated Pathogen Surve
 
 ## Build the master table
 
-The builder accepts either the nested layout used during data preparation or the flat layout in `eclipse_data_all.zip`:
+The builder accepts the nested layout used during data preparation, the flat layout in `eclipse_data_all.zip`, and an extracted bundle such as `data/eclipse_data_all/`. It auto-detects the extracted bundle directory when no explicit path is supplied:
 
 ```bash
 python3 scripts/build_master_tsv.py --data-dir /path/to/eclipse-cli/data --version 0.1.0

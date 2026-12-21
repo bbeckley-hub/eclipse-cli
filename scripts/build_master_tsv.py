@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from eclipse_data import write_master
+from eclipse_data import resolve_data_dir, write_master
 
 
 def main(argv=None) -> int:
@@ -21,19 +21,16 @@ def main(argv=None) -> int:
         "--data-root",
         dest="data_dir",
         default=None,
-        help="ECLIPSE data directory, or a repository root containing data/",
+        help="ECLIPSE data directory, repository root, or parent of an extracted data bundle",
     )
     parser.add_argument("--out", default=None, help="Output master TSV path")
     parser.add_argument("--version", default=None, help="Data release version")
     args = parser.parse_args(argv)
 
-    if args.data_dir:
-        root = Path(args.data_dir).expanduser().resolve()
-        data_dir = root / "data" if (root / "data").is_dir() else root
-    else:
-        data_dir = ROOT / "data"
+    root = Path(args.data_dir).expanduser().resolve() if args.data_dir else ROOT
     output = Path(args.out).expanduser().resolve() if args.out else None
     try:
+        data_dir = resolve_data_dir(root)
         master, manifest, report = write_master(data_dir, output, args.version)
     except (OSError, ValueError) as error:
         print(f"eclipse master build failed: {error}", file=sys.stderr)
