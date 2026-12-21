@@ -6,15 +6,15 @@
 # updates persist across container restarts.
 set -e
 
-if [ -d /data ] && [ -w /data ]; then
-    if [ ! -f /data/master/eclipse_master.tsv.gz ]; then
+if [ -d /data ]; then
+    export ECLIPSE_DATA_DIR=/data
+    if [ -w /data ] && [ ! -f /data/master/eclipse_master.tsv.gz ]; then
         if [ -d /usr/local/share/eclipse/data ]; then
             echo "Seeding /data from bundled ECLIPSE dataset..." >&2
             cp -r /usr/local/share/eclipse/data/. /data/
             echo "Seed complete." >&2
         fi
     fi
-    export ECLIPSE_DATA_DIR=/data
 fi
 
 exec eclipse "$@"

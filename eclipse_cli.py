@@ -164,6 +164,22 @@ def find_data_file(data_dir: Path, *rel_paths: str) -> Optional[Path]:
     return None
 
 
+def _normalize_accession(value) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    text = str(value).strip()
+    while True:
+        shortened = re.sub(
+            r"\.(fna|fasta|fa|gz)$", "", text, flags=re.IGNORECASE
+        )
+        if shortened == text:
+            break
+        text = shortened
+    if text[:4].upper() == "GCF_":
+        text = "GCA_" + text[4:]
+    return text
+
+
 def read_tsv(path, **kwargs) -> pd.DataFrame:
     path = Path(path)
     if not path.exists():
@@ -175,18 +191,15 @@ def read_tsv(path, **kwargs) -> pd.DataFrame:
 
     compression = "gzip" if path.suffix == ".gz" else None
     try:
-        return pd.read_csv(
+        frame = pd.read_csv(
             path, sep="\t", dtype=str,
             compression=compression, **kwargs,
         )
     except pd.errors.ParserError as e:
-        print(f"⚠️  ParserError in {path.name}: {e}", file=sys.stderr)
-        print("    Falling back to Python engine (malformed rows skipped).",
-              file=sys.stderr)
-        return pd.read_csv(
-            path, sep="\t", dtype=str, compression=compression,
-            engine="python", on_bad_lines="warn", **kwargs,
-        )
+        raise ValueError(f"Malformed TSV in {path}: {e}") from e
+    if "accession.1" in frame.columns:
+        frame = frame.rename(columns={"accession.1": "reference_accession"})
+    return frame
 
 
 def load_master(data_dir: Path) -> pd.DataFrame:
@@ -196,7 +209,10 @@ def load_master(data_dir: Path) -> pd.DataFrame:
             f"Master table not found under {data_dir}/master/\n"
             "  Run: eclipse init"
         )
-    return read_tsv(p)
+    frame = read_tsv(p)
+    if "accession" in frame.columns:
+        frame["accession"] = frame["accession"].map(_normalize_accession)
+    return frame
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +427,8 @@ def filter_max_contamination(df, value, debug=False):
 
 
 def filter_has_st(df, debug=False):
-    mask = df["mlst_st"].notna() & (df["mlst_st"].fillna("").str.strip().ne(""))
+    values = df["mlst_st"].fillna("").astype(str).str.strip().str.lower()
+    mask = ~values.isin(["", "-", "na", "unknown"])
     result = df[mask]
     debug_step("--has-st", result, debug)
     return result
@@ -439,7 +456,7 @@ def filter_has_chtyper(df, debug=False):
 
 def _gene_col(df_gene: pd.DataFrame) -> Optional[str]:
     for c in [
-        "gene", "Gene", "gene_name", "Gene_Name",
+        "gene", "Gene", "gene_name", "Gene_Name", "gene_symbol", "Gene_Symbol",
         "mutation", "Mutation", "mutation_name", "Mutation_Name",
         "replicon", "Replicon", "AMR_Gene", "Virulence_Gene",
     ]:
@@ -482,56 +499,107 @@ def _split_genes(value):
     return [g.strip() for g in str(value).split(",") if g.strip()]
 
 
-def _gene_filter(df, gene_path, genes, match_all, label, debug=False):
-    if gene_path is None or not Path(gene_path).exists():
+def _read_gene_table(gene_path, label):
+    if gene_path is None:
         log_error(f"Gene table not found for {label}: {gene_path}")
+        sys.exit(1)
+    path = Path(gene_path)
+    if not path.exists():
+        gz = path.with_suffix(path.suffix + ".gz")
+        if gz.exists():
+            path = gz
+    if not path.exists():
+        log_error(f"Gene table not found for {label}: {path}")
         log_info("Reinstall the package or run: eclipse init")
         sys.exit(1)
-
-    df_gene = read_tsv(gene_path)
+    df_gene = read_tsv(path)
     if "accession" not in df_gene.columns:
-        log_error(f"Gene table {Path(gene_path).name} has no accession column")
+        log_error(f"Gene table {path.name} has no accession column")
         sys.exit(1)
-
-    df_gene["accession"] = (
-        df_gene["accession"].astype(str)
-        .str.replace(r"\.(fna|fasta|fa)$", "", regex=True)
-    )
-
+    df_gene["accession"] = df_gene["accession"].map(_normalize_accession)
+    df_gene = df_gene[
+        df_gene["accession"].str.match(r"^GCA_\d+(?:\.\d+)?$")
+    ].copy()
+    if df_gene.empty:
+        log_error(f"Gene table {path.name} has no genome-level accessions")
+        sys.exit(1)
     gene_col = _gene_col(df_gene)
     if not gene_col:
-        log_warn(f"No gene column found in {Path(gene_path).name}")
-        return df
+        log_error(f"No gene column found in {path.name}")
+        sys.exit(1)
+    return df_gene, gene_col
 
+
+def _frequency_genes(gene_path):
+    path = Path(gene_path)
+    if path.name.endswith(".tsv.gz"):
+        suffix = ".tsv.gz"
+    elif path.name.endswith(".tsv"):
+        suffix = ".tsv"
+    else:
+        return set()
+    base = path.name[: -len(suffix)]
+    if not base.endswith("_all"):
+        return set()
+    frequency_path = path.with_name(base[:-4] + "_gene_freq" + suffix)
+    if not frequency_path.exists():
+        return set()
+    frequency = read_tsv(frequency_path)
+    if "gene" not in frequency.columns:
+        return set()
+    return {
+        _norm_gene(value) for value in frequency["gene"].dropna()
+        if str(value).strip()
+    }
+
+
+def _gene_hit_sets(gene_path, genes, label):
+    df_gene, gene_col = _read_gene_table(gene_path, label)
     vocab = df_gene[gene_col].fillna("").astype(str)
-
-    unknown = []
-    for g in genes:
-        if not vocab.map(lambda v, _g=g: _gene_matches(v, _g)).any():
-            unknown.append(g)
-
+    frequency_genes = _frequency_genes(gene_path)
+    if frequency_genes:
+        available = {_norm_gene(value) for value in vocab if str(value).strip()}
+        missing = frequency_genes - available
+        if missing:
+            log_warn(
+                f"{label} per-genome table covers {len(available & frequency_genes)} "
+                f"of {len(frequency_genes)} frequency-listed genes; {len(missing)} "
+                "genes are unavailable in this data release"
+            )
+    unknown = [
+        gene for gene in genes
+        if not vocab.map(lambda value, requested=gene: _gene_matches(value, requested)).any()
+    ]
     if unknown:
         log_error(f"Unknown gene(s) in {Path(gene_path).name}: {', '.join(unknown)}")
-        examples = sorted(set(vocab.head(50).tolist()))
-        print(f"    Example valid names: {', '.join(examples[:15])}",
-              file=sys.stderr)
+        frequency_unknown = [
+            gene for gene in unknown if _norm_gene(gene) in frequency_genes
+        ]
+        if frequency_unknown:
+            print(
+                "    Listed in the frequency summary but absent from per-genome "
+                "annotations; a complete data release is required for these genes.",
+                file=sys.stderr,
+            )
+        examples = sorted({value for value in vocab if value})[:15]
+        print(f"    Example valid names: {', '.join(examples)}", file=sys.stderr)
         sys.exit(1)
-
     hit_sets = []
-    for g in genes:
-        mask = vocab.map(lambda v, _g=g: _gene_matches(v, _g))
+    for gene in genes:
+        mask = vocab.map(lambda value, requested=gene: _gene_matches(value, requested))
         hit_sets.append(set(df_gene.loc[mask, "accession"]))
+    return hit_sets
 
+
+def _gene_filter(df, gene_path, genes, match_all, label, debug=False):
+    hit_sets = _gene_hit_sets(gene_path, genes, label)
     if match_all:
         valid = hit_sets[0] if hit_sets else set()
-        for s in hit_sets[1:]:
-            valid = valid.intersection(s)
+        for hits in hit_sets[1:]:
+            valid = valid.intersection(hits)
     else:
-        valid = set()
-        for s in hit_sets:
-            valid = valid.union(s)
-
-    result = df[df["accession"].isin(valid)]
+        valid = set().union(*hit_sets) if hit_sets else set()
+    result = df[df["accession"].map(_normalize_accession).isin(valid)]
     debug_step(f"{label} {','.join(genes)}", result, debug)
     return result
 
@@ -606,23 +674,10 @@ CARBAPENEMASE_RE = re.compile(
 
 
 def filter_crab(df, data_dir, debug=False):
-    amr_path = _amr_path(data_dir)
-    if amr_path is None:
-        log_warn("AMR table not found; cannot apply --crab")
-        return df
-
-    amr = read_tsv(amr_path)
-    amr["accession"] = amr["accession"].astype(str).str.replace(
-        r"\.(fna|fasta|fa)$", "", regex=True
-    )
-    gene_col = _gene_col(amr)
-    if not gene_col:
-        log_warn("No gene column in AMR table")
-        return df
-
+    amr, gene_col = _read_gene_table(_amr_path(data_dir), "--crab")
     hits = amr[amr[gene_col].fillna("").str.contains(CARBAPENEMASE_RE, na=False)]
     accs = set(hits["accession"])
-    result = df[df["accession"].isin(accs)]
+    result = df[df["accession"].map(_normalize_accession).isin(accs)]
     debug_step(
         f"--crab ({len(accs):,} accessions with acquired carbapenemase)",
         result, debug,
@@ -655,6 +710,36 @@ GENE_FN = {
     "plasmid": filter_plasmid,
     "mutation": filter_mutation,
 }
+
+
+def apply_gene_filters(df, data_dir, args):
+    active = [
+        (module, getattr(args, module))
+        for module in ("amr", "vir", "plasmid", "mutation")
+        if getattr(args, module)
+    ]
+    if not active:
+        return df
+    if not args.any:
+        for module, genes in active:
+            df = GENE_FN[module](df, data_dir, genes, match_all=True, debug=args.debug)
+        return df
+    path_functions = {
+        "amr": _amr_path,
+        "vir": _vir_path,
+        "plasmid": _plasmid_path,
+        "mutation": _mutation_path,
+    }
+    valid = set()
+    for module, genes in active:
+        hit_sets = _gene_hit_sets(
+            path_functions[module](data_dir), _split_genes(genes), "--" + module
+        )
+        if hit_sets:
+            valid.update(set().union(*hit_sets))
+    result = df[df["accession"].map(_normalize_accession).isin(valid)]
+    debug_step("--any gene union", result, args.debug)
+    return result
 
 
 def apply_or(df, fname, value, debug=False):
@@ -1519,8 +1604,8 @@ def main(argv=None):
         args.st, args.fumc, args.fimh, args.serotype, args.o_type, args.h_type,
         args.phylogroup, args.country, args.region, args.source, args.host,
         args.year, args.amr, args.vir, args.plasmid, args.mutation,
-        args.crab, args.complete_only, args.min_completeness,
-        args.max_contamination, args.has_st, args.has_serotype,
+        args.crab, args.complete_only, args.min_completeness is not None,
+        args.max_contamination is not None, args.has_st, args.has_serotype,
         args.has_chtyper,
         any(getattr(args, "not_" + f) for f in (
             "st", "fumc", "fimh", "serotype", "o_type", "h_type",
@@ -1560,25 +1645,14 @@ def main(argv=None):
     # Gene filters
     if args.crab:
         df = filter_crab(df, data_dir, debug=args.debug)
-    if args.amr:
-        df = filter_amr(df, data_dir, args.amr, match_all=not args.any,
-                        debug=args.debug)
-    if args.vir:
-        df = filter_vir(df, data_dir, args.vir, match_all=not args.any,
-                        debug=args.debug)
-    if args.plasmid:
-        df = filter_plasmid(df, data_dir, args.plasmid,
-                            match_all=not args.any, debug=args.debug)
-    if args.mutation:
-        df = filter_mutation(df, data_dir, args.mutation,
-                             match_all=not args.any, debug=args.debug)
+    df = apply_gene_filters(df, data_dir, args)
 
     # Quality filters
     if args.complete_only:
         df = filter_complete(df, args.debug)
-    if args.min_completeness:
+    if args.min_completeness is not None:
         df = filter_min_completeness(df, args.min_completeness, args.debug)
-    if args.max_contamination:
+    if args.max_contamination is not None:
         df = filter_max_contamination(df, args.max_contamination, args.debug)
     if args.has_st:
         df = filter_has_st(df, args.debug)
