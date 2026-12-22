@@ -28,12 +28,12 @@ Both read the same data and return the same numbers. Pick the tool that matches 
 ## What's in v0.1.0
 
 - **The full ECLIPSE dataset bundled** — 431,592 unique assemblies, 40 columns, gz-compressed, shipped in the wheel; queries run offline
-- **Four typing modules in the master** — MLST (52,620 unique ST-typed genomes), CHTyper, serotype (2,826 unique O:H values), and phylogroup, all pre-joined per accession
+- **Four typing modules in the master** — MLST (50,753 genomes with an assigned ST in the master), CHTyper, serotype (2,826 unique O:H values), and phylogroup, all pre-joined per accession
 - **Gene annotations joined at query time** — AMR (AMRFinderPlus), VFDB, PlasmidFinder, and point mutations; the master stays lean and gene tables stay independent
-- **Boolean query layer** — comma = OR within a flag, AND across flags, plus a `--not-*` exclusion twin for every filter field
+- **Boolean query layer** — comma = OR within a flag, AND across flags (with `--any` unioning gene matches across active gene modules), plus a `--not-*` exclusion twin for every filter field
 - **Lineage shortcuts** — 13 pre-defined E. coli clone signatures (ST131, ST131-H30, ST73, ST95, ST69, ST10, ST405, ST648, ST410, ST38, ST12, ST127, ST1193)
 - **`--crab` acquired-carbapenemase filter** — KPC, NDM, VIM, IMP, OXA-48-like; searches the AMR table once and matches with a compiled regex
-- **Data quality fixes** — MLST duplicates removed (329 accessions, 52,949 → 52,620), ragged MLST rows repaired (51,133 rows carried an extra HIGH/LOW column), and `GCF_*` metadata accessions mapped to `GCA_*` so all tables join cleanly
+- **Data quality fixes** — typing-source duplicates removed before merging, ragged MLST rows repaired, and `GCF_*`/`GCA_*` accessions normalized so tables join cleanly
 - **`eclipse init`** — installs or refreshes the data bundle from [argus-data](https://github.com/bbeckley-hub/argus-data) releases, SHA256-verified, with offline `-f/--from-file` installs
 - **All-gzipped releases** — 15 gzipped files, deterministic zip (fixed entry mtimes), so re-running the packager yields the same sha256
 
@@ -138,14 +138,14 @@ ST, FumC/FimH, and serotype values accept prefix and case variants (`131`, `ST13
 | `--vir` | Virulence gene(s), comma-separated | `--vir fimH` |
 | `--plasmid` | Plasmid replicon(s), comma-separated | `--plasmid IncFIB` |
 | `--mutation` | Point mutation(s), comma-separated | `--mutation gyrA_S83L` |
-| `--any` | Match ANY of the given genes (default is ALL) | `--amr blaCTX-M-15,blaTEM-1 --any` |
+| `--any` | Match ANY of the given genes, unioning across active gene modules (default is ALL) | `--amr blaCTX-M-15,blaTEM-1 --any` |
 | `--crab` | Carbapenemase-producing: carries any acquired carbapenemase (KPC, NDM, VIM, IMP, OXA-48-like) | `--crab` |
 
 Gene names are matched on anchored, punctuation-insensitive base names: `blaCTX-M-15` matches numbered alleles (`blaCTX-M-15_1`, …) and `fimH` matches `fimH_27`, `fimH_30`, etc. An unknown gene is fatal (exit code 1) in both ALL and `--any` modes, with the valid-name catalogue printed for you.
 
 **Scope note on gene annotation coverage:** the gene tables ship alongside the master but cover a **subset** of the collection. In data v1.0.0:
-- `amr_all.tsv.gz` and `vfdb_all.tsv.gz` cover ~1.8K annotated genomes (top AMR frequency: `blaEC` at 94.77% of the AMR-annotated set; top VFDB: `rpoS` at 98.62%)
-- `plasmid_all.tsv.gz` covers ~1.7K annotated genomes (top replicon: `IncFIB(AP001918)_1` at 59.32%)
+- The AMR, plasmid, and mutation tables are partial per-genome snapshots; the VFDB per-genome table contains 32 distinct gene labels.
+- The VFDB frequency summary lists 541 genes, including `csgA` and `rpoS`, but those genes have no per-genome annotation rows in this release. Queries for them fail explicitly instead of returning an unfiltered or misleading result; a complete data release is required.
 - On genomes without annotation, a gene is **unknown**, not confirmed absent — the exact denominators per module are visible in the corresponding `*_gene_freq.tsv.gz` tables
 
 ### Quality filters
@@ -346,7 +346,7 @@ eclipse --lineage ST131-H30 --country "United States" --count
 eclipse --amr blaEC --count
 eclipse --amr blaCTX-M-15,blaTEM-1 --any --count
 eclipse --crab --count
-eclipse --vir rpoS --count
+eclipse --vir aap --count
 eclipse --plasmid IncFIB --count
 ```
 
@@ -387,9 +387,24 @@ Zero duplication. If the admin updates the shared copy with `eclipse init --forc
 
 ---
 
+## Docker
+
+The image build downloads the pinned v1.0.0 data release, verifies its SHA256, and builds a wheel containing all 15 data files. Local `data/` content is excluded from the build context.
+
+```bash
+docker build -t eclipse-cli .
+docker run --rm eclipse-cli --st 131 --count
+```
+
+To use an existing data directory, mount it at `/data`; the entrypoint sets `ECLIPSE_DATA_DIR=/data`. A writable empty mount is seeded from the bundled dataset.
+
+---
+
 ## Data Requirements (Development)
 
-For development, the CLI can read from `./data/` when present. Distributed packages bundle the data under `share/eclipse/data/`. The v1.0.0 data bundle is published in the [argus-data](https://github.com/bbeckley-hub/argus-data) repository and contains **15 gzipped files**; raw TSV/TXT build inputs are excluded from published distributions.
+For development, the CLI can read from `./data/` when present. Published packages bundle the data under `share/eclipse/data/`. The v1.0.0 data bundle is published in the [argus-data](https://github.com/bbeckley-hub/argus-data) repository and contains **15 gzipped files**; raw TSV/TXT build inputs are excluded from published distributions.
+
+A source build with a complete `data/` directory includes the dataset. A build with no `data/` directory produces a code-only package; set `ECLIPSE_REQUIRE_DATA=1` to make that an error. An incomplete `data/` directory is always rejected rather than silently producing a partial bundle.
 
 ```
 data/
@@ -411,7 +426,7 @@ data/
 ├── metadata/
 │   └── eclipse_metadata.tsv.gz     # NCBI assembly metadata
 ├── mlst/
-│   └── mlst_all.tsv.gz             # 52,620 unique ST-typed genomes
+│   └── mlst_all.tsv.gz             # typing source; 52,503 canonical accessions after normalization
 ├── phylogroup/
 │   └── phylogroup_all.tsv.gz       # Clermont phylogroups
 └── serotype/
@@ -420,11 +435,13 @@ data/
 
 Gene annotation tables are **not merged into the master** — they are joined by accession at query time so the master stays lean and each gene table can be updated independently.
 
-To regenerate the master TSV from individual modules:
+To regenerate the master TSV from individual modules (both nested release and flat module layouts are accepted):
 
 ```bash
-python scripts/build_master_tsv.py
+python scripts/build_master_tsv.py --data-dir /path/to/data --output /path/to/eclipse_master.tsv
 ```
+
+Without `--output`, the builder writes `<data-dir>/master/eclipse_master.tsv`. Gzipped inputs are supported.
 
 To build a release-ready data bundle for `eclipse init`:
 
@@ -440,10 +457,14 @@ The script validates every expected file, uses deterministic entry timestamps so
 ## Testing
 
 ```bash
-python3 -m pytest tests/ -q
+python3 -m pytest tests/test_eclipse.py -q
 ```
 
-The suite pins golden counts to the shipped data release and covers CLI queries, exports, configuration, debugging, and data installation.
+The pytest suite covers mutation parsing, accession normalization, gene-filter errors, Boolean gene logic, quality thresholds, and gzip builder inputs. The release self-test additionally pins golden counts to the shipped data release and covers CLI queries, exports, configuration, debugging, and data installation:
+
+```bash
+bash tests/eclipse_selftest.sh --quick
+```
 
 ---
 
