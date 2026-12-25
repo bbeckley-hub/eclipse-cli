@@ -3,6 +3,10 @@
 **Command-line access to the ECLIPSE *Escherichia coli* genomic surveillance database.**
 
 [![PyPI](https://img.shields.io/pypi/v/eclipse-cli.svg)](https://pypi.org/project/eclipse-cli/)
+[![PyPI Downloads](https://img.shields.io/pypi/dm/eclipse-cli.svg)](https://pypi.org/project/eclipse-cli/)
+[![Docker Hub](https://img.shields.io/docker/v/bbeckleyhub/eclipse-cli?label=Docker%20Hub&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
+[![Docker Pulls](https://img.shields.io/docker/pulls/bbeckleyhub/eclipse-cli?label=docker%20pulls&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
+[![Docker Image Size](https://img.shields.io/docker/image-size/bbeckleyhub/eclipse-cli/latest?label=image%20size&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
 [![Data release](https://img.shields.io/badge/data%20release-v1.0.0-blue)](https://github.com/bbeckley-hub/argus-data/releases/tag/eclipse-data-v1.0.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
