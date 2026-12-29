@@ -4,6 +4,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/eclipse-cli.svg)](https://pypi.org/project/eclipse-cli/)
 [![PyPI Downloads](https://img.shields.io/pypi/dm/eclipse-cli.svg)](https://pypi.org/project/eclipse-cli/)
+[![PyPI Downloads](https://static.pepy.tech/personalized-badge/eclipse-cli?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/eclipse-cli)
 [![Docker Hub](https://img.shields.io/docker/v/bbeckleyhub/eclipse-cli?label=Docker%20Hub&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
 [![Docker Pulls](https://img.shields.io/docker/pulls/bbeckleyhub/eclipse-cli?label=docker%20pulls&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
 [![Docker Image Size](https://img.shields.io/docker/image-size/bbeckleyhub/eclipse-cli/latest?label=image%20size&logo=docker)](https://hub.docker.com/r/bbeckleyhub/eclipse-cli)
